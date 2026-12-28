@@ -1,0 +1,537 @@
+package com.example.enderfarm;
+
+import net.fabricmc.api.ClientModInitializer;
+import com.mojang.brigadier.arguments.IntegerArgumentType;
+import com.mojang.brigadier.arguments.StringArgumentType;
+import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
+import net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource;
+import static net.fabricmc.fabric.api.client.command.v2.ClientCommandManager.argument;
+import static net.fabricmc.fabric.api.client.command.v2.ClientCommandManager.literal;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
+import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.block.AnvilBlock;
+import net.minecraft.block.BarrelBlock;
+import net.minecraft.block.Block;
+import net.minecraft.block.ShulkerBoxBlock;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.option.KeyBinding;
+import net.minecraft.client.util.InputUtil;
+import net.minecraft.component.DataComponentTypes;
+import net.minecraft.component.type.ItemEnchantmentsComponent;
+import net.minecraft.enchantment.Enchantment;
+import net.minecraft.entity.EquipmentSlot;
+import net.minecraft.entity.mob.EndermanEntity;
+import net.minecraft.item.*;
+import net.minecraft.registry.entry.RegistryEntry;
+import net.minecraft.registry.tag.EnchantmentTags;
+import net.minecraft.screen.*;
+import net.minecraft.screen.slot.Slot;
+import net.minecraft.screen.slot.SlotActionType;
+import net.minecraft.text.Text;
+import net.minecraft.util.Hand;
+import net.minecraft.util.hit.BlockHitResult;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Direction;
+import net.minecraft.util.math.Vec3d;
+import org.lwjgl.glfw.GLFW;
+
+import java.io.*;
+import java.nio.file.*;
+import java.util.*;
+
+public class EnderFarm implements ClientModInitializer {
+    // Cấu hình (config/enderfarm.properties)
+    private int sellAt = 128;
+    private String sellCommand = "sell";
+    private int delay = 5;
+
+    private KeyBinding farmKey, enchantKey;
+    private boolean farming, enchanting;
+    private int wait, timeout, sellCooldown, walkTicks;
+
+    private Vec3d home; // chỗ đứng farm
+    private boolean returning;
+
+    private final List<ItemStack> made = new ArrayList<>(); // đồ mod đã ép
+    private boolean storing;
+
+    // Đồ ép xong: barrel hoặc ah
+    private String output = "barrel";
+    private String ahPrice = "";
+    private int ahConfirmSlot = -1;
+    private ItemStack done = ItemStack.EMPTY;
+    private int ahStep, ahFrom, ahHeld;
+
+    private enum Sell { NONE, OPENING, MOVING }
+    private Sell sell = Sell.NONE;
+
+    private ItemStack gear = ItemStack.EMPTY, book = ItemStack.EMPTY;
+    private final List<ItemStack[]> failed = new ArrayList<>();
+
+    @Override
+    public void onInitializeClient() {
+        loadConfig();
+        registerCommands();
+        farmKey = key("Bật/tắt farm Enderman", GLFW.GLFW_KEY_J);
+        enchantKey = key("Bật/tắt ép đồ", GLFW.GLFW_KEY_K);
+        ClientTickEvents.END_CLIENT_TICK.register(this::tick);
+        ClientPlayConnectionEvents.DISCONNECT.register((h, mc) -> {
+            farming = enchanting = returning = false;
+            home = null;
+            sell = Sell.NONE;
+            release(mc);
+        });
+    }
+
+    private KeyBinding key(String name, int code) {
+        return KeyBindingHelper.registerKeyBinding(new KeyBinding(name, InputUtil.Type.KEYSYM, code, "EnderFarm"));
+    }
+
+    private void loadConfig() {
+        Path path = FabricLoader.getInstance().getConfigDir().resolve("enderfarm.properties");
+        try {
+            Properties p = new Properties();
+            if (Files.exists(path)) {
+                try (Reader r = Files.newBufferedReader(path)) { p.load(r); }
+                sellAt = Integer.parseInt(p.getProperty("sellAt", "128").trim());
+                sellCommand = p.getProperty("sellCommand", "sell").trim().replaceFirst("^/", "");
+                output = p.getProperty("output", "barrel").trim().toLowerCase();
+                ahPrice = p.getProperty("ahPrice", "").trim();
+                ahConfirmSlot = Integer.parseInt(p.getProperty("ahConfirmSlot", "-1").trim());
+                delay = Math.max(2, Integer.parseInt(p.getProperty("delay", "5").trim()));
+            } else {
+                Files.writeString(path, "sellAt=128\nsellCommand=sell\ndelay=5\noutput=barrel\nahPrice=\nahConfirmSlot=-1\n");
+            }
+        } catch (IOException | NumberFormatException e) {
+            System.err.println("[EnderFarm] config: " + e);
+        }
+    }
+
+    private void registerCommands() {
+        ClientCommandRegistrationCallback.EVENT.register((dispatcher, access) -> dispatcher.register(literal("ef")
+                .executes(c -> info(c.getSource()))
+                .then(literal("barrel").executes(c -> { output = "barrel"; return save(c.getSource()); }))
+                .then(literal("ah")
+                        .executes(c -> { output = "ah"; return save(c.getSource()); })
+                        .then(argument("price", StringArgumentType.word()).executes(c -> {
+                            output = "ah";
+                            ahPrice = StringArgumentType.getString(c, "price");
+                            return save(c.getSource());
+                        })))
+                .then(literal("confirm").then(argument("slot", IntegerArgumentType.integer(-1, 89)).executes(c -> {
+                    ahConfirmSlot = IntegerArgumentType.getInteger(c, "slot");
+                    return save(c.getSource());
+                })))
+                .then(literal("sellat").then(argument("count", IntegerArgumentType.integer(1, 2304)).executes(c -> {
+                    sellAt = IntegerArgumentType.getInteger(c, "count");
+                    return save(c.getSource());
+                })))));
+    }
+
+    private int info(FabricClientCommandSource src) {
+        src.sendFeedback(Text.literal("[EnderFarm] output=" + output + ", giá AH=" + ahPrice
+                + ", ô xác nhận=" + ahConfirmSlot + ", bán ngọc khi có " + sellAt));
+        return 1;
+    }
+
+    private int save(FabricClientCommandSource src) {
+        Path path = FabricLoader.getInstance().getConfigDir().resolve("enderfarm.properties");
+        try {
+            Files.writeString(path, "sellAt=" + sellAt + "\nsellCommand=" + sellCommand + "\ndelay=" + delay
+                    + "\noutput=" + output + "\nahPrice=" + ahPrice + "\nahConfirmSlot=" + ahConfirmSlot + "\n");
+        } catch (IOException e) {
+            src.sendError(Text.literal("[EnderFarm] không lưu được config: " + e.getMessage()));
+        }
+        return info(src);
+    }
+
+    private void msg(MinecraftClient mc, String s) {
+        mc.player.sendMessage(Text.literal("[EnderFarm] " + s), false);
+    }
+
+    private void tick(MinecraftClient mc) {
+        if (mc.player == null || mc.world == null || mc.interactionManager == null) return;
+
+        while (farmKey.wasPressed()) {
+            farming = !farming;
+            if (!farming) { returning = false; release(mc); }
+            sell = Sell.NONE;
+            msg(mc, "Farm: " + (farming ? "BẬT" : "TẮT"));
+        }
+        while (enchantKey.wasPressed()) {
+            enchanting = !enchanting;
+            sell = Sell.NONE;
+            timeout = 0;
+            release(mc);
+            failed.clear();
+            storing = false;
+            restore(mc);
+            if (enchanting) {
+                if (!returning) home = mc.player.getPos();
+                returning = false;
+            } else {
+                returning = home != null;
+            }
+            msg(mc, "Ép đồ: " + (enchanting ? "BẬT" : "TẮT"));
+        }
+        if (!mc.player.isAlive()) { farming = enchanting = returning = false; home = null; release(mc); return; }
+        if (sellCooldown > 0) sellCooldown--;
+        if (wait > 0) { wait--; return; }
+
+        if (enchanting) { enchantTick(mc); return; }
+        if (returning) { returnHome(mc); return; }
+        if (!farming) return;
+
+        if (sell != Sell.NONE) { sellTick(mc); return; }
+        if (mc.currentScreen != null) return;
+
+        if (sellCooldown == 0 && countPearls(mc) >= sellAt) {
+            mc.player.networkHandler.sendChatCommand(sellCommand);
+            sell = Sell.OPENING;
+            timeout = 60;
+            wait = delay;
+            return;
+        }
+        attack(mc);
+    }
+
+    // ===== Đánh Enderman =====
+    private void attack(MinecraftClient mc) {
+        var p = mc.player;
+        if (!(p.getMainHandStack().getItem() instanceof SwordItem)) return;
+        if (p.getAttackCooldownProgress(0.5f) < 1.0f) return;
+        Vec3d eye = p.getEyePos();
+        mc.world.getEntitiesByClass(EndermanEntity.class, p.getBoundingBox().expand(4),
+                        e -> e.isAlive() && e.getBoundingBox().squaredMagnitude(eye) <= 9.0 && p.canSee(e))
+                .stream()
+                .min(Comparator.comparingDouble(p::squaredDistanceTo))
+                .ifPresent(e -> {
+                    // ngắm vào chân, tránh nhìn vào mắt
+                    Vec3d d = e.getPos().add(0, 0.5, 0).subtract(eye);
+                    p.setYaw((float) Math.toDegrees(Math.atan2(d.z, d.x)) - 90f);
+                    p.setPitch((float) -Math.toDegrees(Math.atan2(d.y, Math.hypot(d.x, d.z))));
+                    mc.interactionManager.attackEntity(p, e);
+                    p.swingHand(Hand.MAIN_HAND);
+                });
+    }
+
+    // ===== Bán ngọc =====
+    private int countPearls(MinecraftClient mc) {
+        int n = 0;
+        for (ItemStack s : mc.player.getInventory().main)
+            if (s.isOf(Items.ENDER_PEARL)) n += s.getCount();
+        return n;
+    }
+
+    private void sellTick(MinecraftClient mc) {
+        ScreenHandler h = mc.player.currentScreenHandler;
+        boolean open = h instanceof GenericContainerScreenHandler;
+        if (sell == Sell.OPENING) {
+            if (open) { sell = Sell.MOVING; timeout = 100; wait = delay; }
+            else if (--timeout <= 0) {
+                msg(mc, "Không thấy GUI /" + sellCommand + ", thử lại sau 30s");
+                sell = Sell.NONE;
+                sellCooldown = 600;
+            }
+            return;
+        }
+        if (!open) { sell = Sell.NONE; sellCooldown = 100; return; }
+        if (--timeout > 0) {
+            for (Slot s : h.slots) {
+                if (s.inventory == mc.player.getInventory() && s.getStack().isOf(Items.ENDER_PEARL)) {
+                    click(mc, s.id);
+                    wait = 2;
+                    return;
+                }
+            }
+        }
+        mc.player.closeHandledScreen();
+        sell = Sell.NONE;
+        sellCooldown = 100;
+        wait = delay;
+    }
+
+    // ===== Ép đồ =====
+    private void enchantTick(MinecraftClient mc) {
+        ScreenHandler h = mc.player.currentScreenHandler;
+        if (storing && output.equals("ah")) { sellAh(mc, h); return; }
+        if (storing && h instanceof GenericContainerScreenHandler barrel) store(mc, barrel);
+        else if (h instanceof ShulkerBoxScreenHandler) pickFromShulker(mc, h);
+        else if (h instanceof AnvilScreenHandler anvil) useAnvil(mc, anvil);
+        else if (mc.currentScreen == null) {
+            if (storing) openBlock(mc, BarrelBlock.class, "barrel");
+            else if (findPair(mc.player.getInventory().main)) openBlock(mc, AnvilBlock.class, "đe (anvil)");
+            else openBlock(mc, ShulkerBoxBlock.class, "shulker");
+        }
+    }
+
+    private void openBlock(MinecraftClient mc, Class<? extends Block> type, String name) {
+        var p = mc.player;
+        Vec3d eye = p.getEyePos();
+        BlockPos c = p.getBlockPos(), target = null;
+        double best = Double.MAX_VALUE;
+        for (BlockPos pos : BlockPos.iterate(c.add(-10, -2, -10), c.add(10, 3, 10))) {
+            if (!type.isInstance(mc.world.getBlockState(pos).getBlock())) continue;
+            double d = eye.squaredDistanceTo(Vec3d.ofCenter(pos));
+            if (d < best) { best = d; target = pos.toImmutable(); }
+        }
+        if (target == null) { stop(mc, "Không thấy " + name + " trong 10 block"); return; }
+
+        Vec3d center = Vec3d.ofCenter(target);
+        if (best > 12) { // còn xa thì đi thẳng tới
+            if (++walkTicks > 100) { stop(mc, "Bị kẹt, không đi tới được " + name); return; }
+            p.setYaw((float) Math.toDegrees(Math.atan2(center.z - eye.z, center.x - eye.x)) - 90f);
+            mc.options.forwardKey.setPressed(true);
+            mc.options.jumpKey.setPressed(p.horizontalCollision && p.isOnGround());
+            return;
+        }
+        release(mc);
+        if (++timeout > 5) { stop(mc, "Không mở được " + name); return; }
+        mc.interactionManager.interactBlock(p, Hand.MAIN_HAND,
+                new BlockHitResult(center, Direction.UP, target, false));
+        wait = delay * 3;
+    }
+
+    private void returnHome(MinecraftClient mc) {
+        if (mc.currentScreen != null) return;
+        var p = mc.player;
+        double dx = home.x - p.getX(), dz = home.z - p.getZ();
+        if (Math.hypot(dx, dz) <= 0.4) { returning = false; release(mc); return; }
+        if (++walkTicks > 200) {
+            returning = farming = false;
+            release(mc);
+            msg(mc, "Bị kẹt, không về được chỗ farm, đã tắt farm");
+            return;
+        }
+        p.setYaw((float) Math.toDegrees(Math.atan2(dz, dx)) - 90f);
+        p.setPitch(20f);
+        mc.options.forwardKey.setPressed(true);
+        mc.options.jumpKey.setPressed(p.horizontalCollision && p.isOnGround());
+    }
+
+    private void release(MinecraftClient mc) {
+        if (walkTicks == 0) return;
+        walkTicks = 0;
+        mc.options.forwardKey.setPressed(false);
+        mc.options.jumpKey.setPressed(false);
+    }
+
+    private void pickFromShulker(MinecraftClient mc, ScreenHandler h) {
+        timeout = 0;
+        List<ItemStack> all = new ArrayList<>(mc.player.getInventory().main);
+        for (Slot s : h.slots)
+            if (s.inventory != mc.player.getInventory()) all.add(s.getStack());
+
+        // đồ đã ép mà hết sách phù hợp thì đem cất barrel trước
+        for (ItemStack g : mc.player.getInventory().main) {
+            if (isMade(g) && !findPair(withBooks(g, all))) {
+                storing = true;
+                done = g.copy();
+                mc.player.closeHandledScreen();
+                wait = delay;
+                return;
+            }
+        }
+
+        if (!findPair(all)) { stop(mc, "Xong, không còn cặp đồ + sách nào ép được"); return; }
+
+        for (ItemStack need : new ItemStack[]{gear, book}) {
+            if (mc.player.getInventory().main.stream().anyMatch(s -> s == need)) continue;
+            if (mc.player.getInventory().getEmptySlot() < 0) { stop(mc, "Túi đầy"); return; }
+            for (Slot s : h.slots) {
+                if (s.getStack() == need) {
+                    click(mc, s.id);
+                    wait = delay;
+                    return; // tick sau tìm lại cặp
+                }
+            }
+        }
+        mc.player.closeHandledScreen();
+        wait = delay;
+    }
+
+    private void useAnvil(MinecraftClient mc, AnvilScreenHandler h) {
+        timeout = 0;
+        ItemStack a = h.getSlot(0).getStack(), b = h.getSlot(1).getStack();
+        if (a.isEmpty() || b.isEmpty()) {
+            if (a.isEmpty() && !findPair(mc.player.getInventory().main)) {
+                mc.player.closeHandledScreen();
+                wait = delay;
+                return;
+            }
+            ItemStack need = a.isEmpty() ? gear : book;
+            for (Slot s : h.slots) {
+                if (s.inventory == mc.player.getInventory() && s.getStack() == need) {
+                    click(mc, s.id);
+                    wait = delay;
+                    return;
+                }
+            }
+            mc.player.closeHandledScreen();
+            wait = delay;
+            return;
+        }
+        if (h.getSlot(2).getStack().isEmpty()) {
+            // quá đắt hoặc không ép được
+            failed.add(new ItemStack[]{a.copy(), b.copy()});
+            mc.player.closeHandledScreen();
+        } else if (!mc.player.isCreative() && mc.player.experienceLevel < h.getLevelCost()) {
+            stop(mc, "Thiếu XP, cần " + h.getLevelCost() + " level");
+            return;
+        } else {
+            ItemStack in = a.copy();
+            made.removeIf(m -> ItemStack.areItemsAndComponentsEqual(m, in));
+            made.add(h.getSlot(2).getStack().copy());
+            click(mc, 2);
+        }
+        wait = delay * 2;
+    }
+
+    private boolean isMade(ItemStack s) {
+        return made.stream().anyMatch(m -> ItemStack.areItemsAndComponentsEqual(m, s));
+    }
+
+    private List<ItemStack> withBooks(ItemStack g, List<ItemStack> all) {
+        List<ItemStack> list = new ArrayList<>();
+        list.add(g);
+        for (ItemStack s : all)
+            if (s.isOf(Items.ENCHANTED_BOOK)) list.add(s);
+        return list;
+    }
+
+    private void store(MinecraftClient mc, GenericContainerScreenHandler h) {
+        timeout = 0;
+        for (Slot s : h.slots) {
+            if (s.inventory == mc.player.getInventory() && isMade(s.getStack())) {
+                if (h.getInventory().containsAny(ItemStack::isEmpty)) {
+                    click(mc, s.id);
+                    wait = delay;
+                } else {
+                    stop(mc, "Barrel đầy");
+                }
+                return;
+            }
+        }
+        storing = false;
+        mc.player.closeHandledScreen();
+        wait = delay;
+    }
+
+    // Tìm quần/giày + sách giúp tăng enchant, lưu vào gear/book
+    private boolean findPair(List<ItemStack> items) {
+        for (ItemStack g : items) {
+            if (!(g.getItem() instanceof ArmorItem armor)) continue;
+            EquipmentSlot slot = armor.getSlotType();
+            if (slot != EquipmentSlot.LEGS && slot != EquipmentSlot.FEET) continue;
+            for (ItemStack b : items) {
+                if (b.isOf(Items.ENCHANTED_BOOK) && useful(g, b) && !hasFailed(g, b)) {
+                    gear = g;
+                    book = b;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean useful(ItemStack g, ItemStack b) {
+        ItemEnchantmentsComponent have = g.getOrDefault(DataComponentTypes.ENCHANTMENTS, ItemEnchantmentsComponent.DEFAULT);
+        ItemEnchantmentsComponent add = b.getOrDefault(DataComponentTypes.STORED_ENCHANTMENTS, ItemEnchantmentsComponent.DEFAULT);
+        boolean better = false;
+        for (var entry : add.getEnchantmentEntries()) {
+            RegistryEntry<Enchantment> e = entry.getKey();
+            if (e.isIn(EnchantmentTags.CURSE)) return false;
+            if (!e.value().isAcceptableItem(g)) continue;
+            boolean conflict = have.getEnchantmentEntries().stream()
+                    .anyMatch(o -> !o.getKey().equals(e) && !Enchantment.canBeCombined(e, o.getKey()));
+            if (conflict) continue;
+            int old = have.getLevel(e), lvl = entry.getIntValue();
+            if (lvl > old || (lvl == old && old < e.value().getMaxLevel())) better = true;
+        }
+        return better;
+    }
+
+    private boolean hasFailed(ItemStack g, ItemStack b) {
+        return failed.stream().anyMatch(f -> ItemStack.areItemsAndComponentsEqual(f[0], g)
+                && ItemStack.areItemsAndComponentsEqual(f[1], b));
+    }
+
+    // Đổi chỗ ô túi đồ với ô hotbar đang cầm
+    private void swap(MinecraftClient mc, int from, int held) {
+        if (from == held) return;
+        mc.interactionManager.clickSlot(mc.player.playerScreenHandler.syncId,
+                from < 9 ? 36 + from : from, held, SlotActionType.SWAP, mc.player);
+    }
+
+    // Trả kiếm về tay
+    private void restore(MinecraftClient mc) {
+        if (ahStep > 0) {
+            if (mc.currentScreen != null) mc.player.closeHandledScreen();
+            swap(mc, ahFrom, ahHeld);
+        }
+        ahStep = 0;
+    }
+
+    private boolean holdingDone(MinecraftClient mc) {
+        return ItemStack.areItemsAndComponentsEqual(mc.player.getMainHandStack(), done);
+    }
+
+    private void sellAh(MinecraftClient mc, ScreenHandler h) {
+        if (ahPrice.isEmpty()) { stop(mc, "Chưa đặt giá, gõ /ef ah <giá>"); return; }
+        if (ahStep == 0) {
+            if (mc.currentScreen != null) return;
+            var main = mc.player.getInventory().main;
+            ahFrom = -1;
+            for (int i = 0; i < main.size(); i++)
+                if (ItemStack.areItemsAndComponentsEqual(main.get(i), done)) { ahFrom = i; break; }
+            if (ahFrom < 0) { storing = false; return; }
+            ahHeld = mc.player.getInventory().selectedSlot;
+            swap(mc, ahFrom, ahHeld);
+            ahStep = 1;
+            wait = delay * 2;
+        } else if (ahStep == 1) {
+            if (!holdingDone(mc)) { stop(mc, "Không cầm được đồ cần bán"); return; }
+            mc.player.networkHandler.sendChatCommand("ah sell " + ahPrice);
+            ahStep = 2;
+            wait = delay * 6;
+        } else if (ahStep == 2) {
+            if (h instanceof GenericContainerScreenHandler) {
+                if (ahConfirmSlot < 0 || ahConfirmSlot >= h.slots.size()) {
+                    for (Slot s : h.slots)
+                        if (s.inventory != mc.player.getInventory() && s.hasStack())
+                            msg(mc, "ô " + s.id + ": " + s.getStack().getName().getString());
+                    stop(mc, "Gõ /ef confirm <số ô nút xác nhận> rồi bấm K lại");
+                    return;
+                }
+                mc.interactionManager.clickSlot(h.syncId, ahConfirmSlot, 0, SlotActionType.PICKUP, mc.player);
+            }
+            ahStep = 3;
+            wait = delay * 4;
+        } else {
+            if (mc.currentScreen != null) mc.player.closeHandledScreen();
+            if (holdingDone(mc)) { stop(mc, "Bán AH không được (hết ô AH?)"); return; }
+            for (int i = 0; i < made.size(); i++)
+                if (ItemStack.areItemsAndComponentsEqual(made.get(i), done)) { made.remove(i); break; }
+            swap(mc, ahFrom, ahHeld);
+            ahStep = 0;
+            storing = false;
+            wait = delay;
+        }
+    }
+
+    private void click(MinecraftClient mc, int slot) {
+        mc.interactionManager.clickSlot(mc.player.currentScreenHandler.syncId, slot, 0, SlotActionType.QUICK_MOVE, mc.player);
+    }
+
+    private void stop(MinecraftClient mc, String why) {
+        enchanting = false;
+        returning = home != null;
+        timeout = 0;
+        release(mc);
+        if (mc.currentScreen != null) mc.player.closeHandledScreen();
+        restore(mc);
+        msg(mc, why);
+    }
+}
