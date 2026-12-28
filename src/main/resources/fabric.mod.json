@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "enderfarm",
+  "version": "1.5.0",
+  "name": "EnderFarm",
+  "environment": "client",
+  "entrypoints": { "client": ["com.example.enderfarm.EnderFarm"] },
+  "depends": { "minecraft": "1.21.1", "fabricloader": ">=0.16.0", "fabric-api": "*" }
+}
