@@ -59,6 +59,7 @@ public class EnderFarm implements ClientModInitializer {
 
     private final List<ItemStack> made = new ArrayList<>(); // đồ mod đã ép
     private boolean storing;
+    private int resumeLevel; // > 0: đang chờ đủ level để ép tiếp
 
     // Đồ ép xong: barrel hoặc ah
     private String output = "barrel";
@@ -169,6 +170,7 @@ public class EnderFarm implements ClientModInitializer {
             timeout = 0;
             release(mc);
             failed.clear();
+            resumeLevel = 0;
             storing = false;
             restore(mc);
             if (enchanting) {
@@ -186,6 +188,17 @@ public class EnderFarm implements ClientModInitializer {
         if (enchanting) { enchantTick(mc); return; }
         if (returning) { returnHome(mc); return; }
         if (!farming) return;
+        if (resumeLevel > 0 && sell == Sell.NONE && mc.currentScreen == null
+                && mc.player.experienceLevel >= resumeLevel) {
+            msg(mc, "Đủ level, ép tiếp");
+            resumeLevel = 0;
+            home = mc.player.getPos();
+            timeout = 0;
+            walkTicks = 0;
+            storing = false;
+            enchanting = true;
+            return;
+        }
 
         if (sell != Sell.NONE) { sellTick(mc); return; }
         if (mc.currentScreen != null) return;
@@ -406,7 +419,9 @@ public class EnderFarm implements ClientModInitializer {
             failed.add(new ItemStack[]{a.copy(), b.copy()});
             mc.player.closeHandledScreen();
         } else if (!mc.player.isCreative() && mc.player.experienceLevel < h.getLevelCost()) {
-            stop(mc, "Thiếu XP, cần " + h.getLevelCost() + " level");
+            int cost = h.getLevelCost();
+            stop(mc, "Thiếu XP, cần " + cost + " level, đủ sẽ tự ép tiếp");
+            resumeLevel = cost;
             return;
         } else {
             ItemStack in = a.copy();
@@ -418,7 +433,12 @@ public class EnderFarm implements ClientModInitializer {
     }
 
     private boolean isMade(ItemStack s) {
-        return made.stream().anyMatch(m -> ItemStack.areItemsAndComponentsEqual(m, s));
+        if (made.stream().anyMatch(m -> ItemStack.areItemsAndComponentsEqual(m, s))) return true;
+        // Cất barrel: quần/giày đã có enchant trong túi cũng tính, khỏi bị sót
+        // (bán AH thì chỉ bán đồ mod nhớ chắc là nó ép)
+        if (!output.equals("barrel") || !(s.getItem() instanceof ArmorItem armor)) return false;
+        EquipmentSlot slot = armor.getSlotType();
+        return (slot == EquipmentSlot.LEGS || slot == EquipmentSlot.FEET) && s.hasEnchantments();
     }
 
     private List<ItemStack> withBooks(ItemStack g, List<ItemStack> all) {
