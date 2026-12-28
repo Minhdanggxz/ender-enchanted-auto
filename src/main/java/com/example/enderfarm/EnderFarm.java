@@ -31,6 +31,9 @@ import net.minecraft.screen.slot.Slot;
 import net.minecraft.screen.slot.SlotActionType;
 import net.minecraft.text.Text;
 import net.minecraft.util.Hand;
+import net.minecraft.world.RaycastContext;
+import net.minecraft.util.math.MathHelper;
+import net.minecraft.util.hit.HitResult;
 import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Direction;
@@ -204,17 +207,28 @@ public class EnderFarm implements ClientModInitializer {
         if (p.getAttackCooldownProgress(0.5f) < 1.0f) return;
         Vec3d eye = p.getEyePos();
         mc.world.getEntitiesByClass(EndermanEntity.class, p.getBoundingBox().expand(4),
-                        e -> e.isAlive() && e.getBoundingBox().squaredMagnitude(eye) <= 9.0 && p.canSee(e))
+                        e -> e.isAlive() && e.getBoundingBox().squaredMagnitude(eye) <= 9.0 && aimPoint(mc, e) != null)
                 .stream()
                 .min(Comparator.comparingDouble(p::squaredDistanceTo))
                 .ifPresent(e -> {
                     // ngắm vào chân, tránh nhìn vào mắt
-                    Vec3d d = e.getPos().add(0, 0.5, 0).subtract(eye);
+                    Vec3d d = aimPoint(mc, e).subtract(eye);
                     p.setYaw((float) Math.toDegrees(Math.atan2(d.z, d.x)) - 90f);
                     p.setPitch((float) -Math.toDegrees(Math.atan2(d.y, Math.hypot(d.x, d.z))));
                     mc.interactionManager.attackEntity(p, e);
                     p.swingHand(Hand.MAIN_HAND);
                 });
+    }
+
+    // Điểm trên chân/thân không bị block che (Enderman hay bị trần che đầu)
+    private Vec3d aimPoint(MinecraftClient mc, EndermanEntity e) {
+        Vec3d eye = mc.player.getEyePos();
+        for (double y : new double[]{0.5, 1.0, 1.5, 0.15}) {
+            Vec3d point = e.getPos().add(0, y, 0);
+            if (mc.world.raycast(new RaycastContext(eye, point, RaycastContext.ShapeType.COLLIDER,
+                    RaycastContext.FluidHandling.NONE, mc.player)).getType() == HitResult.Type.MISS) return point;
+        }
+        return null;
     }
 
     // ===== Bán ngọc =====
@@ -288,9 +302,21 @@ public class EnderFarm implements ClientModInitializer {
             return;
         }
         release(mc);
+        double dx = center.x - eye.x, dy = center.y - eye.y, dz = center.z - eye.z;
+        float yaw = (float) Math.toDegrees(Math.atan2(dz, dx)) - 90f;
+        float pitch = (float) -Math.toDegrees(Math.atan2(dy, Math.hypot(dx, dz)));
+        if (Math.abs(MathHelper.wrapDegrees(yaw - p.getYaw())) > 2 || Math.abs(pitch - p.getPitch()) > 2) {
+            p.setYaw(yaw);
+            p.setPitch(pitch);
+            wait = 4; // chờ server nhận góc nhìn
+            return;
+        }
         if (++timeout > 5) { stop(mc, "Không mở được " + name); return; }
-        mc.interactionManager.interactBlock(p, Hand.MAIN_HAND,
-                new BlockHitResult(center, Direction.UP, target, false));
+        if (!(p.raycast(4.5, 0f, false) instanceof BlockHitResult hit) || !hit.getBlockPos().equals(target)) {
+            stop(mc, name + " bị block khác che");
+            return;
+        }
+        mc.interactionManager.interactBlock(p, Hand.MAIN_HAND, hit);
         wait = delay * 3;
     }
 
@@ -338,10 +364,10 @@ public class EnderFarm implements ClientModInitializer {
         if (!findPair(all)) { stop(mc, "Xong, không còn cặp đồ + sách nào ép được"); return; }
 
         for (ItemStack need : new ItemStack[]{gear, book}) {
-            if (mc.player.getInventory().main.stream().anyMatch(s -> s == need)) continue;
+            if (mc.player.getInventory().main.stream().anyMatch(s -> ItemStack.areItemsAndComponentsEqual(s, need))) continue;
             if (mc.player.getInventory().getEmptySlot() < 0) { stop(mc, "Túi đầy"); return; }
             for (Slot s : h.slots) {
-                if (s.getStack() == need) {
+                if (s.inventory != mc.player.getInventory() && ItemStack.areItemsAndComponentsEqual(s.getStack(), need)) {
                     click(mc, s.id);
                     wait = delay;
                     return; // tick sau tìm lại cặp
@@ -363,12 +389,14 @@ public class EnderFarm implements ClientModInitializer {
             }
             ItemStack need = a.isEmpty() ? gear : book;
             for (Slot s : h.slots) {
-                if (s.inventory == mc.player.getInventory() && s.getStack() == need) {
-                    click(mc, s.id);
+                if (s.inventory == mc.player.getInventory() && ItemStack.areItemsAndComponentsEqual(s.getStack(), need)) {
+                    pickup(mc, s.id);
+                    pickup(mc, a.isEmpty() ? 0 : 1);
                     wait = delay;
                     return;
                 }
             }
+            msg(mc, "Không tìm thấy " + need.getName().getString() + " trong túi");
             mc.player.closeHandledScreen();
             wait = delay;
             return;
@@ -519,6 +547,10 @@ public class EnderFarm implements ClientModInitializer {
             storing = false;
             wait = delay;
         }
+    }
+
+    private void pickup(MinecraftClient mc, int slot) {
+        mc.interactionManager.clickSlot(mc.player.currentScreenHandler.syncId, slot, 0, SlotActionType.PICKUP, mc.player);
     }
 
     private void click(MinecraftClient mc, int slot) {
