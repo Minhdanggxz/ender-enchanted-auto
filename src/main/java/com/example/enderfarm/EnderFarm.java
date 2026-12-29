@@ -431,6 +431,15 @@ public class EnderFarm implements ClientModInitializer {
                 b.get(DataComponentTypes.ENCHANTMENTS));
     }
 
+    // Món giáp đúng loại cần ép và chưa đủ enchant
+    private boolean candidate(ItemStack g) {
+        if (!(g.getItem() instanceof ArmorItem armor)) return false;
+        EquipmentSlot slot = armor.getSlotType();
+        boolean wanted = rules.isEmpty() ? slot == EquipmentSlot.LEGS || slot == EquipmentSlot.FEET
+                : rules.containsKey(slot);
+        return wanted && !complete(g);
+    }
+
     private boolean complete(ItemStack g) {
         if (!(g.getItem() instanceof ArmorItem armor)) return false;
         Set<String> want = rules.get(armor.getSlotType());
@@ -455,11 +464,20 @@ public class EnderFarm implements ClientModInitializer {
         if (target == null) { stop(mc, "Không thấy " + name + " trong 10 block"); return; }
 
         Vec3d center = Vec3d.ofCenter(target);
-        // Nhìn thấy và trong tầm tay thì mở luôn, khỏi đi
-        BlockHitResult sight = mc.world.raycast(new RaycastContext(eye, center,
-                RaycastContext.ShapeType.OUTLINE, RaycastContext.FluidHandling.NONE, p));
-        boolean reachable = sight.getType() == HitResult.Type.BLOCK && sight.getBlockPos().equals(target)
-                && eye.distanceTo(sight.getPos()) <= 4.3;
+        // Nhìn thấy một điểm nào đó của block trong tầm tay thì mở luôn
+        boolean reachable = false;
+        double[][] offsets = {{0, 0, 0}, {0, 0.45, 0}, {0.3, 0.3, 0}, {-0.3, 0.3, 0}, {0, 0.3, 0.3}, {0, 0.3, -0.3}};
+        for (double[] o : offsets) {
+            Vec3d point = Vec3d.ofCenter(target).add(o[0], o[1], o[2]);
+            BlockHitResult sight = mc.world.raycast(new RaycastContext(eye, point,
+                    RaycastContext.ShapeType.OUTLINE, RaycastContext.FluidHandling.NONE, p));
+            if (sight.getType() == HitResult.Type.BLOCK && sight.getBlockPos().equals(target)
+                    && eye.distanceTo(sight.getPos()) <= 4.4) {
+                center = sight.getPos();
+                reachable = true;
+                break;
+            }
+        }
         if (!reachable) {
             // đụng vật cản quá lâu thì bỏ rương đó, sang cái khác
             if (walkTicks > 30 && p.horizontalCollision && isBox(mc, target)) {
@@ -469,7 +487,15 @@ public class EnderFarm implements ClientModInitializer {
                 seen.put(target, new ArrayList<>());
                 return;
             }
-            if (++walkTicks > 100) { stop(mc, "Bị kẹt, không đi tới được " + name); return; }
+            if (++walkTicks > 100) {
+                release(mc);
+                msg(mc, "Bị kẹt khi đi tới " + name + ", thử lại");
+                wait = 20;
+                return;
+            }
+            boolean stuck = walkTicks > 15 && p.horizontalCollision;
+            mc.options.leftKey.setPressed(stuck && (walkTicks / 20) % 2 == 0);
+            mc.options.rightKey.setPressed(stuck && (walkTicks / 20) % 2 == 1);
             p.setYaw((float) Math.toDegrees(Math.atan2(center.z - eye.z, center.x - eye.x)) - 90f);
             mc.options.forwardKey.setPressed(true);
             mc.options.jumpKey.setPressed(p.horizontalCollision && p.isOnGround());
@@ -521,6 +547,8 @@ public class EnderFarm implements ClientModInitializer {
         walkTicks = 0;
         mc.options.forwardKey.setPressed(false);
         mc.options.jumpKey.setPressed(false);
+        mc.options.leftKey.setPressed(false);
+        mc.options.rightKey.setPressed(false);
     }
 
     private void pickFromShulker(MinecraftClient mc, ScreenHandler h) {
@@ -554,50 +582,94 @@ public class EnderFarm implements ClientModInitializer {
                 }
             }
         }
+        // Chưa có món nào chờ ép thì lấy luôn, khỏi phải quay lại
+        if (inv.main.stream().noneMatch(this::candidate) && inv.getEmptySlot() >= 0) {
+            for (Slot s : h.slots) {
+                if (s.inventory != inv && candidate(s.getStack())) {
+                    click(mc, s.id);
+                    wait = delay;
+                    return;
+                }
+            }
+        }
         mc.player.closeHandledScreen();
         current = null;
         wait = delay;
     }
 
+    private int anvilTries, noOutput;
+
+    // Mỗi bước chỉ click một lần rồi chờ server, dựa vào đúng những gì đang nằm trên đe
     private void useAnvil(MinecraftClient mc, AnvilScreenHandler h) {
         timeout = 0;
+        var inv = mc.player.getInventory();
         ItemStack a = h.getSlot(0).getStack(), b = h.getSlot(1).getStack();
-        if (a.isEmpty() || b.isEmpty()) {
-            if (a.isEmpty() && !findPair(mc.player.getInventory().main)) {
-                mc.player.closeHandledScreen();
-                wait = delay;
-                return;
-            }
-            ItemStack need = a.isEmpty() ? gear : book;
-            for (Slot s : h.slots) {
-                if (s.inventory == mc.player.getInventory() && ItemStack.areItemsAndComponentsEqual(s.getStack(), need)) {
+        ItemStack cursor = h.getCursorStack();
+        wait = delay;
+
+        // quá lâu không xong: đóng đe mở lại
+        if (++anvilTries > 14) { closeAnvil(mc); return; }
+
+        // đang cầm đồ trên chuột thì đặt xuống đúng chỗ
+        if (!cursor.isEmpty()) {
+            int to = -1;
+            if (cursor.isOf(Items.ENCHANTED_BOOK) && !a.isEmpty() && b.isEmpty()) to = 1;
+            else if (cursor.getItem() instanceof ArmorItem && a.isEmpty()) to = 0;
+            else for (Slot s : h.slots)
+                if (s.inventory == inv && !s.hasStack()) { to = s.id; break; }
+            if (to < 0) closeAnvil(mc);
+            else pickup(mc, to);
+            return;
+        }
+
+        if (a.isEmpty()) {
+            if (!findPair(inv.main)) { closeAnvil(mc); return; }
+            for (Slot s : h.slots)
+                if (s.inventory == inv && ItemStack.areItemsAndComponentsEqual(s.getStack(), gear)) {
                     pickup(mc, s.id);
-                    pickup(mc, a.isEmpty() ? 0 : 1);
-                    wait = delay;
+                    return;
+                }
+            closeAnvil(mc);
+            return;
+        }
+
+        if (b.isEmpty()) {
+            for (Slot s : h.slots) {
+                ItemStack x = s.getStack();
+                if (s.inventory == inv && x.isOf(Items.ENCHANTED_BOOK) && useful(a, x) && !hasFailed(a, x)) {
+                    noOutput = 0;
+                    pickup(mc, s.id);
                     return;
                 }
             }
-            msg(mc, "Không tìm thấy " + need.getName().getString() + " trong túi");
-            mc.player.closeHandledScreen();
-            wait = delay;
+            closeAnvil(mc); // không có sách hợp với món đang trên đe
             return;
         }
+
         if (h.getSlot(2).getStack().isEmpty()) {
-            // quá đắt hoặc không ép được
+            if (++noOutput < 4) return; // chờ server tính kết quả
             failed.add(new ItemStack[]{a.copy(), b.copy()});
-            mc.player.closeHandledScreen();
+            closeAnvil(mc);
         } else if (!mc.player.isCreative() && mc.player.experienceLevel < h.getLevelCost()) {
             int cost = h.getLevelCost();
+            anvilTries = 0;
             stop(mc, "Thiếu XP, cần " + cost + " level, đủ sẽ tự ép tiếp");
             resumeLevel = cost;
-            return;
         } else {
             ItemStack in = a.copy();
-            made.removeIf(m -> ItemStack.areItemsAndComponentsEqual(m, in));
+            made.removeIf(m -> sameGear(m, in));
             made.add(h.getSlot(2).getStack().copy());
             click(mc, 2);
+            anvilTries = 0;
+            noOutput = 0;
+            wait = delay * 2;
         }
-        wait = delay * 2;
+    }
+
+    private void closeAnvil(MinecraftClient mc) {
+        anvilTries = 0;
+        noOutput = 0;
+        mc.player.closeHandledScreen();
     }
 
     private boolean isMade(ItemStack s) {
