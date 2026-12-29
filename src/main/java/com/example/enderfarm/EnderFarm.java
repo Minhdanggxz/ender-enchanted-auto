@@ -364,6 +364,16 @@ public class EnderFarm implements ClientModInitializer {
             pickFromShulker(mc, h);
         else if (h instanceof AnvilScreenHandler anvil) useAnvil(mc, anvil);
         else if (mc.currentScreen == null) {
+            // món đã đủ enchant theo quy tắc thì bán/cất ngay, không đợi hết sách
+            if (!storing && !output.equals("keep")) {
+                for (ItemStack g : mc.player.getInventory().main) {
+                    if (isMade(g) && complete(g)) {
+                        storing = true;
+                        done = g.copy();
+                        return;
+                    }
+                }
+            }
             if (storing) openBlock(mc, pos -> mc.world.getBlockState(pos).getBlock() instanceof BarrelBlock, "barrel");
             else if (findPair(mc.player.getInventory().main))
                 openBlock(mc, pos -> mc.world.getBlockState(pos).getBlock() instanceof AnvilBlock, "đe (anvil)");
@@ -413,6 +423,23 @@ public class EnderFarm implements ClientModInitializer {
                 return;
             }
         }
+    }
+
+    // Cùng loại đồ + cùng enchant (server có thể tự sửa lore, giá ép...)
+    private static boolean sameGear(ItemStack a, ItemStack b) {
+        return a.isOf(b.getItem()) && java.util.Objects.equals(a.get(DataComponentTypes.ENCHANTMENTS),
+                b.get(DataComponentTypes.ENCHANTMENTS));
+    }
+
+    private boolean complete(ItemStack g) {
+        if (!(g.getItem() instanceof ArmorItem armor)) return false;
+        Set<String> want = rules.get(armor.getSlotType());
+        if (want == null || want.isEmpty()) return false;
+        Set<String> have = new HashSet<>();
+        for (var entry : g.getOrDefault(DataComponentTypes.ENCHANTMENTS, ItemEnchantmentsComponent.DEFAULT)
+                .getEnchantmentEntries())
+            entry.getKey().getKey().ifPresent(k -> have.add(k.getValue().getPath()));
+        return have.containsAll(want);
     }
 
     private void openBlock(MinecraftClient mc, Predicate<BlockPos> match, String name) {
@@ -574,7 +601,7 @@ public class EnderFarm implements ClientModInitializer {
     }
 
     private boolean isMade(ItemStack s) {
-        if (made.stream().anyMatch(m -> ItemStack.areItemsAndComponentsEqual(m, s))) return true;
+        if (made.stream().anyMatch(m -> sameGear(m, s))) return true;
         // Cất barrel: quần/giày đã có enchant trong túi cũng tính, khỏi bị sót
         // (bán AH thì chỉ bán đồ mod nhớ chắc là nó ép)
         if (!output.equals("barrel") || !(s.getItem() instanceof ArmorItem armor)) return false;
@@ -729,7 +756,7 @@ public class EnderFarm implements ClientModInitializer {
             if (mc.currentScreen != null) mc.player.closeHandledScreen();
             if (isDone(mc.player.getMainHandStack())) { stop(mc, "Bán AH không được (hết ô AH?)"); return; }
             for (int i = 0; i < made.size(); i++)
-                if (ItemStack.areItemsAndComponentsEqual(made.get(i), done)) { made.remove(i); break; }
+                if (sameGear(made.get(i), done)) { made.remove(i); break; }
             inv.selectedSlot = ahHeld;
             ahStep = 0;
             timeout = 0;
