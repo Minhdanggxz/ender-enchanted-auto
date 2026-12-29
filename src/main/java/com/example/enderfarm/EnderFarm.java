@@ -517,53 +517,76 @@ public class EnderFarm implements ClientModInitializer {
     private void restore(MinecraftClient mc) {
         if (ahStep > 0) {
             if (mc.currentScreen != null) mc.player.closeHandledScreen();
-            swap(mc, ahFrom, ahHeld);
+            mc.player.getInventory().selectedSlot = ahHeld;
         }
         ahStep = 0;
     }
 
-    private boolean holdingDone(MinecraftClient mc) {
-        return ItemStack.areItemsAndComponentsEqual(mc.player.getMainHandStack(), done);
+    // So loại đồ + enchant, bỏ qua lore server tự thêm
+    private boolean isDone(ItemStack s) {
+        return s.isOf(done.getItem()) && Objects.equals(s.get(DataComponentTypes.ENCHANTMENTS),
+                done.get(DataComponentTypes.ENCHANTMENTS));
     }
 
     private void sellAh(MinecraftClient mc, ScreenHandler h) {
         if (ahPrice.isEmpty()) { stop(mc, "Chưa đặt giá, gõ /ef ah <giá>"); return; }
+        var inv = mc.player.getInventory();
         if (ahStep == 0) {
             if (mc.currentScreen != null) return;
-            var main = mc.player.getInventory().main;
-            ahFrom = -1;
-            for (int i = 0; i < main.size(); i++)
-                if (ItemStack.areItemsAndComponentsEqual(main.get(i), done)) { ahFrom = i; break; }
-            if (ahFrom < 0) { storing = false; return; }
-            ahHeld = mc.player.getInventory().selectedSlot;
-            swap(mc, ahFrom, ahHeld);
+            int from = -1;
+            for (int i = 0; i < inv.main.size(); i++)
+                if (isDone(inv.main.get(i))) { from = i; break; }
+            if (from < 0) { storing = false; return; }
+            ahHeld = inv.selectedSlot; // ô đang cầm kiếm
+            ahFrom = from;
+            if (from >= 9) {
+                // đồ nằm trong túi: đưa xuống hotbar (ưu tiên ô trống)
+                ahFrom = ahHeld == 8 ? 7 : 8;
+                for (int i = 0; i < 9; i++)
+                    if (i != ahHeld && inv.main.get(i).isEmpty()) { ahFrom = i; break; }
+                swap(mc, from, ahFrom);
+            }
+            inv.selectedSlot = ahFrom;
             ahStep = 1;
-            wait = delay * 2;
+            timeout = 0;
+            wait = delay * 3;
         } else if (ahStep == 1) {
-            if (!holdingDone(mc)) { stop(mc, "Không cầm được đồ cần bán"); return; }
+            inv.selectedSlot = ahFrom;
+            if (!isDone(mc.player.getMainHandStack())) {
+                if (++timeout > 5) {
+                    stop(mc, "Không cầm được " + done.getName().getString() + ", đang cầm: "
+                            + mc.player.getMainHandStack().getName().getString());
+                } else {
+                    ahStep = 0;
+                    inv.selectedSlot = ahHeld;
+                    wait = delay * 2;
+                }
+                return;
+            }
             mc.player.networkHandler.sendChatCommand("ah sell " + ahPrice);
             ahStep = 2;
-            wait = delay * 6;
+            wait = delay * 8;
         } else if (ahStep == 2) {
             if (h instanceof GenericContainerScreenHandler) {
                 if (ahConfirmSlot < 0 || ahConfirmSlot >= h.slots.size()) {
                     for (Slot s : h.slots)
-                        if (s.inventory != mc.player.getInventory() && s.hasStack())
+                        if (s.inventory != inv && s.hasStack())
                             msg(mc, "ô " + s.id + ": " + s.getStack().getName().getString());
                     stop(mc, "Gõ /ef confirm <số ô nút xác nhận> rồi bấm K lại");
                     return;
                 }
-                mc.interactionManager.clickSlot(h.syncId, ahConfirmSlot, 0, SlotActionType.PICKUP, mc.player);
+                pickup(mc, ahConfirmSlot);
             }
             ahStep = 3;
             wait = delay * 4;
         } else {
             if (mc.currentScreen != null) mc.player.closeHandledScreen();
-            if (holdingDone(mc)) { stop(mc, "Bán AH không được (hết ô AH?)"); return; }
+            if (isDone(mc.player.getMainHandStack())) { stop(mc, "Bán AH không được (hết ô AH?)"); return; }
             for (int i = 0; i < made.size(); i++)
                 if (ItemStack.areItemsAndComponentsEqual(made.get(i), done)) { made.remove(i); break; }
-            swap(mc, ahFrom, ahHeld);
+            inv.selectedSlot = ahHeld;
             ahStep = 0;
+            timeout = 0;
             storing = false;
             wait = delay;
         }
