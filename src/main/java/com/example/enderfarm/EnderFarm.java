@@ -465,6 +465,20 @@ public class EnderFarm implements ClientModInitializer {
                 b.get(DataComponentTypes.ENCHANTMENTS));
     }
 
+    // Sách dùng được cho loại giáp đang cần ép
+    private boolean bookCandidate(ItemStack b) {
+        if (!b.isOf(Items.ENCHANTED_BOOK)) return false;
+        Item[] samples = {Items.DIAMOND_HELMET, Items.DIAMOND_CHESTPLATE, Items.DIAMOND_LEGGINGS, Items.DIAMOND_BOOTS};
+        for (Item item : samples) {
+            ItemStack g = new ItemStack(item);
+            EquipmentSlot slot = ((ArmorItem) item).getSlotType();
+            boolean wanted = rules.isEmpty() ? slot == EquipmentSlot.LEGS || slot == EquipmentSlot.FEET
+                    : rules.containsKey(slot);
+            if (wanted && useful(g, b)) return true;
+        }
+        return false;
+    }
+
     // ===== Sửa đồ bằng Mending =====
     private boolean needsRepair(ItemStack g) {
         if (!(g.getItem() instanceof ArmorItem) || !g.isDamaged() || !(candidate(g) || isMade(g))) return false;
@@ -667,9 +681,19 @@ public class EnderFarm implements ClientModInitializer {
                     if (s.inventory != inv && ItemStack.areItemsAndComponentsEqual(s.getStack(), need)) {
                         if (inv.getEmptySlot() < 0) { stop(mc, "Túi đầy"); return; }
                         click(mc, s.id);
-                        wait = delay;
+                        wait = 2;
                         return; // tick sau cập nhật lại
                     }
+                }
+            }
+        }
+        // Chưa có sách chờ ép thì lấy sẵn một cuốn
+        if (inv.main.stream().noneMatch(this::bookCandidate) && inv.getEmptySlot() >= 0) {
+            for (Slot s : h.slots) {
+                if (s.inventory != inv && bookCandidate(s.getStack())) {
+                    click(mc, s.id);
+                    wait = 2;
+                    return;
                 }
             }
         }
@@ -678,14 +702,14 @@ public class EnderFarm implements ClientModInitializer {
             for (Slot s : h.slots) {
                 if (s.inventory != inv && candidate(s.getStack())) {
                     click(mc, s.id);
-                    wait = delay;
+                    wait = 2;
                     return;
                 }
             }
         }
         mc.player.closeHandledScreen();
         current = null;
-        wait = delay;
+        wait = 2;
     }
 
     private int anvilTries, noOutput;
@@ -696,10 +720,10 @@ public class EnderFarm implements ClientModInitializer {
         var inv = mc.player.getInventory();
         ItemStack a = h.getSlot(0).getStack(), b = h.getSlot(1).getStack();
         ItemStack cursor = h.getCursorStack();
-        wait = delay;
+        wait = 2;
 
         // quá lâu không xong: đóng đe mở lại
-        if (++anvilTries > 14) { closeAnvil(mc); return; }
+        if (++anvilTries > 30) { closeAnvil(mc); return; }
 
         // đang cầm đồ trên chuột thì đặt xuống đúng chỗ
         if (!cursor.isEmpty()) {
@@ -717,7 +741,7 @@ public class EnderFarm implements ClientModInitializer {
             if (!findPair(inv.main)) { closeAnvil(mc); return; }
             for (Slot s : h.slots)
                 if (s.inventory == inv && ItemStack.areItemsAndComponentsEqual(s.getStack(), gear)) {
-                    pickup(mc, s.id);
+                    toAnvil(mc, s.id);
                     return;
                 }
             closeAnvil(mc);
@@ -729,7 +753,7 @@ public class EnderFarm implements ClientModInitializer {
                 ItemStack x = s.getStack();
                 if (s.inventory == inv && x.isOf(Items.ENCHANTED_BOOK) && useful(a, x) && !hasFailed(a, x)) {
                     noOutput = 0;
-                    pickup(mc, s.id);
+                    toAnvil(mc, s.id);
                     return;
                 }
             }
@@ -738,7 +762,7 @@ public class EnderFarm implements ClientModInitializer {
         }
 
         if (h.getSlot(2).getStack().isEmpty()) {
-            if (++noOutput < 4) return; // chờ server tính kết quả
+            if (++noOutput < 6) return; // chờ server tính kết quả
             failed.add(new ItemStack[]{a.copy(), b.copy()});
             closeAnvil(mc);
         } else if (!mc.player.isCreative() && mc.player.experienceLevel < h.getLevelCost()) {
@@ -755,6 +779,12 @@ public class EnderFarm implements ClientModInitializer {
             noOutput = 0;
             wait = delay * 2;
         }
+    }
+
+    // Shift-click lên đe; thử mấy lần không được thì nhấc đồ, tick sau đặt xuống
+    private void toAnvil(MinecraftClient mc, int slot) {
+        if (anvilTries < 8) click(mc, slot);
+        else pickup(mc, slot);
     }
 
     private void closeAnvil(MinecraftClient mc) {
