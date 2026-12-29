@@ -428,7 +428,20 @@ public class EnderFarm implements ClientModInitializer {
         if (target == null) { stop(mc, "Không thấy " + name + " trong 10 block"); return; }
 
         Vec3d center = Vec3d.ofCenter(target);
-        if (best > 12) { // còn xa thì đi thẳng tới
+        // Nhìn thấy và trong tầm tay thì mở luôn, khỏi đi
+        BlockHitResult sight = mc.world.raycast(new RaycastContext(eye, center,
+                RaycastContext.ShapeType.OUTLINE, RaycastContext.FluidHandling.NONE, p));
+        boolean reachable = sight.getType() == HitResult.Type.BLOCK && sight.getBlockPos().equals(target)
+                && eye.distanceTo(sight.getPos()) <= 4.3;
+        if (!reachable) {
+            // đụng vật cản quá lâu thì bỏ rương đó, sang cái khác
+            if (walkTicks > 30 && p.horizontalCollision && isBox(mc, target)) {
+                release(mc);
+                walkTicks = 0;
+                msg(mc, "Không tới được 1 " + name + ", bỏ qua");
+                seen.put(target, new ArrayList<>());
+                return;
+            }
             if (++walkTicks > 100) { stop(mc, "Bị kẹt, không đi tới được " + name); return; }
             p.setYaw((float) Math.toDegrees(Math.atan2(center.z - eye.z, center.x - eye.x)) - 90f);
             mc.options.forwardKey.setPressed(true);
@@ -501,7 +514,7 @@ public class EnderFarm implements ClientModInitializer {
         List<ItemStack> local = new ArrayList<>(inv.main);
         for (Slot s : h.slots)
             if (s.inventory != inv) local.add(s.getStack());
-        if (!findPair(inv.main) && (findPair(local) || (!hasUnseen(mc) && findPair(everything(mc))))) {
+        if (!findPair(inv.main) && (findPair(local) || findPair(everything(mc)))) {
             for (ItemStack need : new ItemStack[]{gear, book}) {
                 if (inv.main.stream().anyMatch(x -> ItemStack.areItemsAndComponentsEqual(x, need))) continue;
                 for (Slot s : h.slots) {
