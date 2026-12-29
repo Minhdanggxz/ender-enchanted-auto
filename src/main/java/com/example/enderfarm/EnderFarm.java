@@ -14,6 +14,7 @@ import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.block.AnvilBlock;
 import java.util.function.Predicate;
 import net.minecraft.block.ChestBlock;
+import net.minecraft.block.enums.ChestType;
 import net.minecraft.block.BarrelBlock;
 import net.minecraft.block.Block;
 import net.minecraft.block.ShulkerBoxBlock;
@@ -366,7 +367,7 @@ public class EnderFarm implements ClientModInitializer {
             if (storing) openBlock(mc, pos -> mc.world.getBlockState(pos).getBlock() instanceof BarrelBlock, "barrel");
             else if (findPair(mc.player.getInventory().main))
                 openBlock(mc, pos -> mc.world.getBlockState(pos).getBlock() instanceof AnvilBlock, "đe (anvil)");
-            else if (hasUnseen(mc))
+            else if (hasUnseen(mc) && !findPair(everything(mc)))
                 openBlock(mc, pos -> isBox(mc, pos) && !seen.containsKey(pos), "shulker/rương");
             else planNext(mc);
         }
@@ -393,7 +394,7 @@ public class EnderFarm implements ClientModInitializer {
     // Đã xem hết: cất đồ xong, hoặc quay lại rương có món cần lấy
     private void planNext(MinecraftClient mc) {
         List<ItemStack> all = everything(mc);
-        if (!output.equals("keep")) {
+        if (!output.equals("keep") && !hasUnseen(mc)) {
             for (ItemStack g : mc.player.getInventory().main) {
                 if (isMade(g) && !findPair(withBooks(g, all))) {
                     storing = true;
@@ -488,10 +489,19 @@ public class EnderFarm implements ClientModInitializer {
         List<ItemStack> here = new ArrayList<>();
         for (Slot s : h.slots)
             if (s.inventory != inv && s.hasStack()) here.add(s.getStack().copy());
-        if (current != null) seen.put(current, here);
+        if (current != null) {
+            seen.put(current, here);
+            // rương đôi: đánh dấu luôn nửa còn lại là đã xem
+            var state = mc.world.getBlockState(current);
+            if (state.getBlock() instanceof ChestBlock && state.get(ChestBlock.CHEST_TYPE) != ChestType.SINGLE)
+                seen.put(current.offset(ChestBlock.getFacing(state)), new ArrayList<>());
+        }
 
-        // Xem hết mọi rương rồi mới lấy đồ
-        if (!findPair(inv.main) && !hasUnseen(mc) && findPair(everything(mc))) {
+        // Đủ cặp ở rương này + túi thì lấy luôn, không thì mới tính rương khác
+        List<ItemStack> local = new ArrayList<>(inv.main);
+        for (Slot s : h.slots)
+            if (s.inventory != inv) local.add(s.getStack());
+        if (!findPair(inv.main) && (findPair(local) || (!hasUnseen(mc) && findPair(everything(mc))))) {
             for (ItemStack need : new ItemStack[]{gear, book}) {
                 if (inv.main.stream().anyMatch(x -> ItemStack.areItemsAndComponentsEqual(x, need))) continue;
                 for (Slot s : h.slots) {
