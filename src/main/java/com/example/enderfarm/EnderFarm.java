@@ -68,6 +68,10 @@ public class EnderFarm implements ClientModInitializer {
     private String buyWord = "của bạn với giá";
     private boolean repairing; // đang cầm đồ hỏng tay trái chờ Mending sửa
     private int repairSlot;
+    private String gopA = "", gopB = ""; // 2 enchant cần gộp, trống = tắt
+    private boolean gopStore;
+    private int repairTicks;       // giữ tối thiểu một lúc rồi mới rút về
+    private boolean returnOffhand; // còn phải trả đồ từ tay trái về túi
     // Đã xem trong shulker/rương nào có gì
     private final Map<BlockPos, List<ItemStack>> seen = new HashMap<>();
     private BlockPos current;
@@ -129,6 +133,8 @@ public class EnderFarm implements ClientModInitializer {
                 ahConfirmSlot = Integer.parseInt(p.getProperty("ahConfirmSlot", "-1").trim());
                 buyWord = p.getProperty("buyWord", buyWord).trim();
                 if (buyWord.equals("bought your")) buyWord = "của bạn với giá";
+                String[] pair = p.getProperty("gop", "").split(",");
+                if (pair.length == 2) setGop(pair[0], pair[1]);
                 for (String rule : p.getProperty("rules", "").split(";")) {
                     String[] kv = rule.split(":", 2);
                     if (kv.length == 2) addRule(kv[0], kv[1]);
@@ -164,6 +170,16 @@ public class EnderFarm implements ClientModInitializer {
                     buyWord = StringArgumentType.getString(c, "text").trim();
                     return save(c.getSource());
                 })))
+                .then(literal("gop")
+                        .then(literal("tat").executes(c -> { gopA = gopB = ""; return save(c.getSource()); }))
+                        .then(argument("a", StringArgumentType.word())
+                                .then(argument("b", StringArgumentType.word()).executes(c -> {
+                                    if (!setGop(StringArgumentType.getString(c, "a"), StringArgumentType.getString(c, "b"))) {
+                                        c.getSource().sendError(Text.literal("Sai tên enchant hoặc 2 tên trùng nhau"));
+                                        return 0;
+                                    }
+                                    return save(c.getSource());
+                                }))))
                 .then(literal("barrel").executes(c -> { output = "barrel"; return save(c.getSource()); }))
                 .then(literal("ah")
                         .executes(c -> { output = "ah"; return save(c.getSource()); })
@@ -197,10 +213,10 @@ public class EnderFarm implements ClientModInitializer {
             Map.entry("chamhong", "unbreaking"),
             Map.entry("suachua", "mending"),
             Map.entry("gai", "thorns"),
-            Map.entry("loinuoc", "depth_strider"),
-            Map.entry("dibang", "frost_walker"),
-            Map.entry("chaylinhhon", "soul_speed"),
-            Map.entry("rinnhanh", "swift_sneak"),
+            Map.entry("saibuoc", "depth_strider"),
+            Map.entry("taobang", "frost_walker"),
+            Map.entry("tocdolinhhon", "soul_speed"),
+            Map.entry("ronrennhanh", "swift_sneak"),
             Map.entry("thoduoinuoc", "respiration"),
             Map.entry("daoduoinuoc", "aqua_affinity"));
 
@@ -230,7 +246,7 @@ public class EnderFarm implements ClientModInitializer {
 
     private int info(FabricClientCommandSource src) {
         src.sendFeedback(Text.literal("[EnderFarm] output=" + output + ", giá AH=" + ahPrice
-                + ", ô xác nhận=" + ahConfirmSlot + ", bán ngọc khi có " + sellAt + ", chữ báo có người mua=" + buyWord + ", quy tắc ép=" + (rules.isEmpty() ? "quần+giày, mọi sách" : rulesText())));
+                + ", ô xác nhận=" + ahConfirmSlot + ", bán ngọc khi có " + sellAt + ", chữ báo có người mua=" + buyWord + ", gộp sách=" + (gopA.isEmpty() ? "tắt" : gopA + " + " + gopB) + ", quy tắc ép=" + (rules.isEmpty() ? "quần+giày, mọi sách" : rulesText())));
         return 1;
     }
 
@@ -238,7 +254,7 @@ public class EnderFarm implements ClientModInitializer {
         Path path = FabricLoader.getInstance().getConfigDir().resolve("enderfarm.properties");
         try {
             Files.writeString(path, "sellAt=" + sellAt + "\nsellCommand=" + sellCommand + "\ndelay=" + delay
-                    + "\noutput=" + output + "\nahPrice=" + ahPrice + "\nahConfirmSlot=" + ahConfirmSlot + "\nrules=" + rulesText() + "\nbuyWord=" + buyWord + "\n");
+                    + "\noutput=" + output + "\nahPrice=" + ahPrice + "\nahConfirmSlot=" + ahConfirmSlot + "\nrules=" + rulesText() + "\nbuyWord=" + buyWord + "\ngop=" + (gopA.isEmpty() ? "" : gopA + "," + gopB) + "\n");
         } catch (IOException e) {
             src.sendError(Text.literal("[EnderFarm] không lưu được config: " + e.getMessage()));
         }
@@ -283,8 +299,12 @@ public class EnderFarm implements ClientModInitializer {
         if (sellCooldown > 0) sellCooldown--;
         if (wait > 0) { wait--; return; }
 
+        if (returnOffhand) {
+            returnOffhandTick(mc);
+            if (returnOffhand && mc.currentScreen == null) return;
+        }
         if (repairing) repairTick(mc);
-        else if (enchanting && farming && mc.currentScreen == null && ahStep == 0 && startRepair(mc)) return;
+        else if (enchanting && farming && mc.currentScreen == null && ahStep == 0 && gopA.isEmpty() && startRepair(mc)) return;
         if (enchanting) { enchantTick(mc); return; }
         if (returning) { returnHome(mc); return; }
         if (!farming) return;
@@ -384,6 +404,7 @@ public class EnderFarm implements ClientModInitializer {
 
     // ===== Ép đồ =====
     private void enchantTick(MinecraftClient mc) {
+        if (!gopA.isEmpty()) { gopTick(mc); return; }
         ScreenHandler h = mc.player.currentScreenHandler;
         if (storing && output.equals("ah") && !ahFull) { sellAh(mc, h); return; }
         if (fetching && h instanceof GenericContainerScreenHandler barrel) { fetch(mc, barrel); return; }
@@ -415,6 +436,129 @@ public class EnderFarm implements ClientModInitializer {
                 openBlock(mc, pos -> isBox(mc, pos) && !seen.containsKey(pos), "shulker/rương");
             else planNext(mc);
         }
+    }
+
+    // ===== Gộp 2 sách rồi cất barrel =====
+    private boolean hasExactly(ItemStack s, String... names) {
+        if (!s.isOf(Items.ENCHANTED_BOOK)) return false;
+        Set<String> have = new HashSet<>();
+        for (var e : s.getOrDefault(DataComponentTypes.STORED_ENCHANTMENTS, ItemEnchantmentsComponent.DEFAULT)
+                .getEnchantmentEntries())
+            e.getKey().getKey().ifPresent(k -> have.add(k.getValue().getPath()));
+        return have.equals(new HashSet<>(Arrays.asList(names)));
+    }
+
+    private Slot invSlot(MinecraftClient mc, ScreenHandler h, Predicate<ItemStack> match) {
+        for (Slot s : h.slots)
+            if (s.inventory == mc.player.getInventory() && match.test(s.getStack())) return s;
+        return null;
+    }
+
+    private void gopTick(MinecraftClient mc) {
+        ScreenHandler h = mc.player.currentScreenHandler;
+        var inv = mc.player.getInventory();
+        Predicate<ItemStack> isA = x -> hasExactly(x, gopA), isB = x -> hasExactly(x, gopB),
+                merged = x -> hasExactly(x, gopA, gopB);
+        boolean haveA = inv.main.stream().anyMatch(isA), haveB = inv.main.stream().anyMatch(isB);
+
+        if (h instanceof AnvilScreenHandler anvil) { gopAnvil(mc, anvil, isA, isB); return; }
+
+        if (h instanceof GenericContainerScreenHandler && gopStore) {
+            timeout = 0;
+            Slot s = invSlot(mc, h, merged);
+            if (s != null) {
+                click(mc, s.id);
+                wait = delay;
+                if (s.hasStack()) stop(mc, "Barrel đầy");
+                return;
+            }
+            mc.player.closeHandledScreen();
+            wait = delay;
+            return;
+        }
+
+        if (h instanceof ShulkerBoxScreenHandler || h instanceof GenericContainerScreenHandler) {
+            timeout = 0;
+            for (Slot s : h.slots) {
+                if (s.inventory == inv) continue;
+                if ((!haveA && isA.test(s.getStack())) || (!haveB && isB.test(s.getStack()))) {
+                    if (inv.getEmptySlot() < 0) { stop(mc, "Túi đầy"); return; }
+                    click(mc, s.id);
+                    wait = 2;
+                    return;
+                }
+            }
+            // rương này không còn gì cần lấy
+            if (current != null && !(haveA && haveB)) {
+                seen.put(current, new ArrayList<>());
+                var state = mc.world.getBlockState(current);
+                if (state.getBlock() instanceof ChestBlock && state.get(ChestBlock.CHEST_TYPE) != ChestType.SINGLE)
+                    seen.put(current.offset(ChestBlock.getFacing(state)), new ArrayList<>());
+            }
+            mc.player.closeHandledScreen();
+            current = null;
+            wait = 2;
+            return;
+        }
+
+        if (mc.currentScreen != null) return;
+        gopStore = inv.main.stream().anyMatch(merged);
+        if (gopStore) openBlock(mc, pos -> mc.world.getBlockState(pos).getBlock() instanceof BarrelBlock, "barrel");
+        else if (haveA && haveB)
+            openBlock(mc, pos -> mc.world.getBlockState(pos).getBlock() instanceof AnvilBlock, "đe (anvil)");
+        else if (hasUnseen(mc))
+            openBlock(mc, pos -> isBox(mc, pos) && !seen.containsKey(pos), "shulker/rương");
+        else stop(mc, "Xong, không còn đủ cặp sách để gộp");
+    }
+
+    private void gopAnvil(MinecraftClient mc, AnvilScreenHandler h, Predicate<ItemStack> isA, Predicate<ItemStack> isB) {
+        timeout = 0;
+        var inv = mc.player.getInventory();
+        ItemStack a = h.getSlot(0).getStack(), b = h.getSlot(1).getStack();
+        wait = 2;
+        if (++anvilTries > 30) { closeAnvil(mc); return; }
+
+        if (!h.getCursorStack().isEmpty()) {
+            ItemStack cursor = h.getCursorStack();
+            int to = -1;
+            if (a.isEmpty() && isA.test(cursor)) to = 0;
+            else if (b.isEmpty() && isB.test(cursor)) to = 1;
+            else for (Slot s : h.slots)
+                if (s.inventory == inv && !s.hasStack()) { to = s.id; break; }
+            if (to < 0) closeAnvil(mc);
+            else pickup(mc, to);
+            return;
+        }
+
+        if (a.isEmpty() || b.isEmpty()) {
+            Slot s = invSlot(mc, h, a.isEmpty() ? isA : isB);
+            if (s == null) closeAnvil(mc);
+            else toAnvil(mc, s.id);
+            return;
+        }
+
+        if (h.getSlot(2).getStack().isEmpty()) {
+            if (++noOutput >= 6) stop(mc, "Hai cuốn này không gộp được");
+        } else if (!mc.player.isCreative() && mc.player.experienceLevel < h.getLevelCost()) {
+            int cost = h.getLevelCost();
+            anvilTries = 0;
+            stop(mc, "Thiếu XP, cần " + cost + " level, đủ sẽ tự làm tiếp");
+            resumeLevel = cost;
+        } else {
+            click(mc, 2);
+            anvilTries = 0;
+            noOutput = 0;
+            seen.clear();
+            wait = delay * 2;
+        }
+    }
+
+    private boolean setGop(String a, String b) {
+        String x = ENCH_VI.getOrDefault(plain(a), plain(a)), y = ENCH_VI.getOrDefault(plain(b), plain(b));
+        if (x.equals(y) || !ENCH_VI.containsValue(x) || !ENCH_VI.containsValue(y)) return false;
+        gopA = x;
+        gopB = y;
+        return true;
     }
 
     private boolean isBox(MinecraftClient mc, BlockPos pos) {
@@ -500,6 +644,8 @@ public class EnderFarm implements ClientModInitializer {
             swapOffhand(mc, i);
             repairSlot = i;
             repairing = true;
+            repairTicks = 0;
+            returnOffhand = false;
             enchanting = false;
             storing = false;
             fetching = false;
@@ -515,6 +661,8 @@ public class EnderFarm implements ClientModInitializer {
     private void repairTick(MinecraftClient mc) {
         if (mc.currentScreen != null || returning) return;
         ItemStack off = mc.player.getOffHandStack();
+        // rút về ngay sau khi đưa qua thì server hay bỏ qua click
+        if (++repairTicks < 30) return;
         if (off.getItem() instanceof ArmorItem && off.isDamaged()) return;
         boolean fixed = off.getItem() instanceof ArmorItem;
         endRepair(mc);
@@ -532,8 +680,18 @@ public class EnderFarm implements ClientModInitializer {
     private void endRepair(MinecraftClient mc) {
         if (!repairing) return;
         repairing = false;
-        if (mc.currentScreen == null && mc.player.getOffHandStack().getItem() instanceof ArmorItem)
-            swapOffhand(mc, repairSlot);
+        returnOffhand = true;
+    }
+
+    // Trả cho tới khi tay trái thật sự hết giáp
+    private void returnOffhandTick(MinecraftClient mc) {
+        if (!returnOffhand || mc.currentScreen != null || ahStep != 0) return;
+        if (!(mc.player.getOffHandStack().getItem() instanceof ArmorItem)) {
+            returnOffhand = false;
+            return;
+        }
+        swapOffhand(mc, repairSlot);
+        wait = 10;
     }
 
     // Món giáp đúng loại cần ép và chưa đủ enchant
@@ -729,7 +887,7 @@ public class EnderFarm implements ClientModInitializer {
         if (!cursor.isEmpty()) {
             int to = -1;
             if (cursor.isOf(Items.ENCHANTED_BOOK) && !a.isEmpty() && b.isEmpty()) to = 1;
-            else if (cursor.getItem() instanceof ArmorItem && a.isEmpty()) to = 0;
+            else if (a.isEmpty() && cursor.getItem() instanceof ArmorItem) to = 0;
             else for (Slot s : h.slots)
                 if (s.inventory == inv && !s.hasStack()) { to = s.id; break; }
             if (to < 0) closeAnvil(mc);
@@ -751,7 +909,8 @@ public class EnderFarm implements ClientModInitializer {
         if (b.isEmpty()) {
             for (Slot s : h.slots) {
                 ItemStack x = s.getStack();
-                if (s.inventory == inv && x.isOf(Items.ENCHANTED_BOOK) && useful(a, x) && !hasFailed(a, x)) {
+                if (s.inventory == inv && x.isOf(Items.ENCHANTED_BOOK)
+                        && useful(a, x) && !hasFailed(a, x)) {
                     noOutput = 0;
                     toAnvil(mc, s.id);
                     return;
@@ -772,8 +931,10 @@ public class EnderFarm implements ClientModInitializer {
             resumeLevel = cost;
         } else {
             ItemStack in = a.copy();
-            made.removeIf(m -> sameGear(m, in));
-            made.add(h.getSlot(2).getStack().copy());
+            if (!in.isOf(Items.ENCHANTED_BOOK)) {
+                made.removeIf(m -> sameGear(m, in));
+                made.add(h.getSlot(2).getStack().copy());
+            }
             click(mc, 2);
             anvilTries = 0;
             noOutput = 0;
