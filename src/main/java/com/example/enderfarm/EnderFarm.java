@@ -12,6 +12,8 @@ import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.block.AnvilBlock;
+import java.util.function.Predicate;
+import net.minecraft.block.ChestBlock;
 import net.minecraft.block.BarrelBlock;
 import net.minecraft.block.Block;
 import net.minecraft.block.ShulkerBoxBlock;
@@ -59,6 +61,11 @@ public class EnderFarm implements ClientModInitializer {
 
     private final List<ItemStack> made = new ArrayList<>(); // đồ mod đã ép
     private boolean storing;
+    // Đã xem trong shulker/rương nào có gì
+    private final Map<BlockPos, List<ItemStack>> seen = new HashMap<>();
+    private BlockPos current;
+    // Quy tắc ép: loại giáp -> enchant được phép. Trống = quần + giày, sách gì cũng ép
+    private final Map<EquipmentSlot, Set<String>> rules = new EnumMap<>(EquipmentSlot.class);
     private int resumeLevel; // > 0: đang chờ đủ level để ép tiếp
 
     // Đồ ép xong: barrel hoặc ah
@@ -104,6 +111,10 @@ public class EnderFarm implements ClientModInitializer {
                 output = p.getProperty("output", "barrel").trim().toLowerCase();
                 ahPrice = p.getProperty("ahPrice", "").trim();
                 ahConfirmSlot = Integer.parseInt(p.getProperty("ahConfirmSlot", "-1").trim());
+                for (String rule : p.getProperty("rules", "").split(";")) {
+                    String[] kv = rule.split(":", 2);
+                    if (kv.length == 2) addRule(kv[0], kv[1]);
+                }
                 delay = Math.max(2, Integer.parseInt(p.getProperty("delay", "5").trim()));
             } else {
                 Files.writeString(path, "sellAt=128\nsellCommand=sell\ndelay=5\noutput=barrel\nahPrice=\nahConfirmSlot=-1\n");
@@ -116,6 +127,21 @@ public class EnderFarm implements ClientModInitializer {
     private void registerCommands() {
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, access) -> dispatcher.register(literal("ef")
                 .executes(c -> info(c.getSource()))
+                .then(literal("ench")
+                        .then(literal("clear").executes(c -> { rules.clear(); return save(c.getSource()); }))
+                        .then(literal("xoa").executes(c -> { rules.clear(); return save(c.getSource()); }))
+                        .then(argument("item", StringArgumentType.word())
+                                .then(argument("list", StringArgumentType.greedyString()).executes(c -> {
+                                    String item = StringArgumentType.getString(c, "item");
+                                    if (!addRule(item, StringArgumentType.getString(c, "list"))) {
+                                        c.getSource().sendError(Text.literal("Món đồ phải là: mu, ao, quan, giay"));
+                                        return 0;
+                                    }
+                                    for (String n : plain(StringArgumentType.getString(c, "list")).split("[, ]+"))
+                                        if (!n.isBlank() && !ENCH_VI.containsKey(n) && !ENCH_VI.containsValue(n.replace("minecraft:", "")))
+                                            c.getSource().sendError(Text.literal("Không biết enchant: " + n));
+                                    return save(c.getSource());
+                                }))))
                 .then(literal("barrel").executes(c -> { output = "barrel"; return save(c.getSource()); }))
                 .then(literal("ah")
                         .executes(c -> { output = "ah"; return save(c.getSource()); })
@@ -134,9 +160,55 @@ public class EnderFarm implements ClientModInitializer {
                 })))));
     }
 
+    private static final Map<String, EquipmentSlot> SLOTS = Map.of("helmet", EquipmentSlot.HEAD,
+            "chest", EquipmentSlot.CHEST, "legs", EquipmentSlot.LEGS, "boots", EquipmentSlot.FEET);
+
+    private static final Map<String, String> ITEMS_VI = Map.of(
+            "mu", "helmet", "ao", "chest", "quan", "legs", "giay", "boots");
+
+    private static final Map<String, String> ENCH_VI = Map.ofEntries(
+            Map.entry("baove", "protection"),
+            Map.entry("chonglua", "fire_protection"),
+            Map.entry("chongno", "blast_protection"),
+            Map.entry("chongdan", "projectile_protection"),
+            Map.entry("satthuongroi", "feather_falling"),
+            Map.entry("chamhong", "unbreaking"),
+            Map.entry("suachua", "mending"),
+            Map.entry("gai", "thorns"),
+            Map.entry("loinuoc", "depth_strider"),
+            Map.entry("dibang", "frost_walker"),
+            Map.entry("chaylinhhon", "soul_speed"),
+            Map.entry("rinnhanh", "swift_sneak"),
+            Map.entry("thoduoinuoc", "respiration"),
+            Map.entry("daoduoinuoc", "aqua_affinity"));
+
+    // bỏ dấu tiếng Việt: "giày" -> "giay"
+    private static String plain(String s) {
+        return java.text.Normalizer.normalize(s.trim().toLowerCase(), java.text.Normalizer.Form.NFD)
+                .replaceAll("\\p{M}", "").replace('đ', 'd');
+    }
+
+    private boolean addRule(String item, String list) {
+        EquipmentSlot slot = SLOTS.get(ITEMS_VI.getOrDefault(plain(item), plain(item)));
+        if (slot == null) return false;
+        Set<String> names = new LinkedHashSet<>();
+        for (String n : plain(list).split("[, ]+"))
+            if (!n.isBlank()) names.add(ENCH_VI.getOrDefault(n, n.replace("minecraft:", "")));
+        rules.put(slot, names);
+        return true;
+    }
+
+    private String rulesText() {
+        StringJoiner out = new StringJoiner(";");
+        SLOTS.forEach((name, slot) -> {
+            if (rules.containsKey(slot)) out.add(name + ":" + String.join(",", rules.get(slot)));
+        });
+        return out.toString();
+    }
+
     private int info(FabricClientCommandSource src) {
         src.sendFeedback(Text.literal("[EnderFarm] output=" + output + ", giá AH=" + ahPrice
-                + ", ô xác nhận=" + ahConfirmSlot + ", bán ngọc khi có " + sellAt));
+                + ", ô xác nhận=" + ahConfirmSlot + ", bán ngọc khi có " + sellAt + ", quy tắc ép=" + (rules.isEmpty() ? "quần+giày, mọi sách" : rulesText())));
         return 1;
     }
 
@@ -144,7 +216,7 @@ public class EnderFarm implements ClientModInitializer {
         Path path = FabricLoader.getInstance().getConfigDir().resolve("enderfarm.properties");
         try {
             Files.writeString(path, "sellAt=" + sellAt + "\nsellCommand=" + sellCommand + "\ndelay=" + delay
-                    + "\noutput=" + output + "\nahPrice=" + ahPrice + "\nahConfirmSlot=" + ahConfirmSlot + "\n");
+                    + "\noutput=" + output + "\nahPrice=" + ahPrice + "\nahConfirmSlot=" + ahConfirmSlot + "\nrules=" + rulesText() + "\n");
         } catch (IOException e) {
             src.sendError(Text.literal("[EnderFarm] không lưu được config: " + e.getMessage()));
         }
@@ -170,6 +242,7 @@ public class EnderFarm implements ClientModInitializer {
             timeout = 0;
             release(mc);
             failed.clear();
+            seen.clear();
             resumeLevel = 0;
             storing = false;
             restore(mc);
@@ -196,6 +269,7 @@ public class EnderFarm implements ClientModInitializer {
             timeout = 0;
             walkTicks = 0;
             storing = false;
+            seen.clear();
             enchanting = true;
             return;
         }
@@ -285,22 +359,68 @@ public class EnderFarm implements ClientModInitializer {
         ScreenHandler h = mc.player.currentScreenHandler;
         if (storing && output.equals("ah")) { sellAh(mc, h); return; }
         if (storing && h instanceof GenericContainerScreenHandler barrel) store(mc, barrel);
-        else if (h instanceof ShulkerBoxScreenHandler) pickFromShulker(mc, h);
+        else if (h instanceof ShulkerBoxScreenHandler || (!storing && h instanceof GenericContainerScreenHandler))
+            pickFromShulker(mc, h);
         else if (h instanceof AnvilScreenHandler anvil) useAnvil(mc, anvil);
         else if (mc.currentScreen == null) {
-            if (storing) openBlock(mc, BarrelBlock.class, "barrel");
-            else if (findPair(mc.player.getInventory().main)) openBlock(mc, AnvilBlock.class, "đe (anvil)");
-            else openBlock(mc, ShulkerBoxBlock.class, "shulker");
+            if (storing) openBlock(mc, pos -> mc.world.getBlockState(pos).getBlock() instanceof BarrelBlock, "barrel");
+            else if (findPair(mc.player.getInventory().main))
+                openBlock(mc, pos -> mc.world.getBlockState(pos).getBlock() instanceof AnvilBlock, "đe (anvil)");
+            else if (hasUnseen(mc))
+                openBlock(mc, pos -> isBox(mc, pos) && !seen.containsKey(pos), "shulker/rương");
+            else planNext(mc);
         }
     }
 
-    private void openBlock(MinecraftClient mc, Class<? extends Block> type, String name) {
+    private boolean isBox(MinecraftClient mc, BlockPos pos) {
+        Block b = mc.world.getBlockState(pos).getBlock();
+        return b instanceof ShulkerBoxBlock || b instanceof ChestBlock;
+    }
+
+    private boolean hasUnseen(MinecraftClient mc) {
+        BlockPos c = mc.player.getBlockPos();
+        for (BlockPos pos : BlockPos.iterate(c.add(-10, -2, -10), c.add(10, 3, 10)))
+            if (isBox(mc, pos) && !seen.containsKey(pos)) return true;
+        return false;
+    }
+
+    private List<ItemStack> everything(MinecraftClient mc) {
+        List<ItemStack> all = new ArrayList<>(mc.player.getInventory().main);
+        seen.values().forEach(all::addAll);
+        return all;
+    }
+
+    // Đã xem hết: cất đồ xong, hoặc quay lại rương có món cần lấy
+    private void planNext(MinecraftClient mc) {
+        List<ItemStack> all = everything(mc);
+        if (!output.equals("keep")) {
+            for (ItemStack g : mc.player.getInventory().main) {
+                if (isMade(g) && !findPair(withBooks(g, all))) {
+                    storing = true;
+                    done = g.copy();
+                    return;
+                }
+            }
+        }
+        if (seen.isEmpty()) { stop(mc, "Không thấy shulker/rương trong 10 block"); return; }
+        if (!findPair(all)) { stop(mc, "Xong, không còn cặp đồ + sách nào ép được"); return; }
+        ItemStack need = mc.player.getInventory().main.stream().anyMatch(x -> x == gear) ? book : gear;
+        for (var entry : seen.entrySet()) {
+            if (entry.getValue().stream().anyMatch(x -> ItemStack.areItemsAndComponentsEqual(x, need))) {
+                BlockPos holder = entry.getKey();
+                openBlock(mc, pos -> pos.equals(holder), "shulker/rương");
+                return;
+            }
+        }
+    }
+
+    private void openBlock(MinecraftClient mc, Predicate<BlockPos> match, String name) {
         var p = mc.player;
         Vec3d eye = p.getEyePos();
         BlockPos c = p.getBlockPos(), target = null;
         double best = Double.MAX_VALUE;
         for (BlockPos pos : BlockPos.iterate(c.add(-10, -2, -10), c.add(10, 3, 10))) {
-            if (!type.isInstance(mc.world.getBlockState(pos).getBlock())) continue;
+            if (!match.test(pos)) continue;
             double d = eye.squaredDistanceTo(Vec3d.ofCenter(pos));
             if (d < best) { best = d; target = pos.toImmutable(); }
         }
@@ -326,9 +446,14 @@ public class EnderFarm implements ClientModInitializer {
         }
         if (++timeout > 5) { stop(mc, "Không mở được " + name); return; }
         if (!(p.raycast(4.5, 0f, false) instanceof BlockHitResult hit) || !hit.getBlockPos().equals(target)) {
-            stop(mc, name + " bị block khác che");
+            if (isBox(mc, target)) {
+                msg(mc, "Bỏ qua 1 " + name + " bị che");
+                seen.put(target, new ArrayList<>());
+                timeout = 0;
+            } else stop(mc, name + " bị block khác che");
             return;
         }
+        current = target;
         mc.interactionManager.interactBlock(p, Hand.MAIN_HAND, hit);
         wait = delay * 3;
     }
@@ -359,35 +484,28 @@ public class EnderFarm implements ClientModInitializer {
 
     private void pickFromShulker(MinecraftClient mc, ScreenHandler h) {
         timeout = 0;
-        List<ItemStack> all = new ArrayList<>(mc.player.getInventory().main);
+        var inv = mc.player.getInventory();
+        List<ItemStack> here = new ArrayList<>();
         for (Slot s : h.slots)
-            if (s.inventory != mc.player.getInventory()) all.add(s.getStack());
+            if (s.inventory != inv && s.hasStack()) here.add(s.getStack().copy());
+        if (current != null) seen.put(current, here);
 
-        // đồ đã ép mà hết sách phù hợp thì đem cất barrel trước
-        for (ItemStack g : mc.player.getInventory().main) {
-            if (isMade(g) && !findPair(withBooks(g, all))) {
-                storing = true;
-                done = g.copy();
-                mc.player.closeHandledScreen();
-                wait = delay;
-                return;
-            }
-        }
-
-        if (!findPair(all)) { stop(mc, "Xong, không còn cặp đồ + sách nào ép được"); return; }
-
-        for (ItemStack need : new ItemStack[]{gear, book}) {
-            if (mc.player.getInventory().main.stream().anyMatch(s -> ItemStack.areItemsAndComponentsEqual(s, need))) continue;
-            if (mc.player.getInventory().getEmptySlot() < 0) { stop(mc, "Túi đầy"); return; }
-            for (Slot s : h.slots) {
-                if (s.inventory != mc.player.getInventory() && ItemStack.areItemsAndComponentsEqual(s.getStack(), need)) {
-                    click(mc, s.id);
-                    wait = delay;
-                    return; // tick sau tìm lại cặp
+        // Xem hết mọi rương rồi mới lấy đồ
+        if (!findPair(inv.main) && !hasUnseen(mc) && findPair(everything(mc))) {
+            for (ItemStack need : new ItemStack[]{gear, book}) {
+                if (inv.main.stream().anyMatch(x -> ItemStack.areItemsAndComponentsEqual(x, need))) continue;
+                for (Slot s : h.slots) {
+                    if (s.inventory != inv && ItemStack.areItemsAndComponentsEqual(s.getStack(), need)) {
+                        if (inv.getEmptySlot() < 0) { stop(mc, "Túi đầy"); return; }
+                        click(mc, s.id);
+                        wait = delay;
+                        return; // tick sau cập nhật lại
+                    }
                 }
             }
         }
         mc.player.closeHandledScreen();
+        current = null;
         wait = delay;
     }
 
@@ -472,7 +590,8 @@ public class EnderFarm implements ClientModInitializer {
         for (ItemStack g : items) {
             if (!(g.getItem() instanceof ArmorItem armor)) continue;
             EquipmentSlot slot = armor.getSlotType();
-            if (slot != EquipmentSlot.LEGS && slot != EquipmentSlot.FEET) continue;
+            if (rules.isEmpty() ? slot != EquipmentSlot.LEGS && slot != EquipmentSlot.FEET
+                    : !rules.containsKey(slot)) continue;
             for (ItemStack b : items) {
                 if (b.isOf(Items.ENCHANTED_BOOK) && useful(g, b) && !hasFailed(g, b)) {
                     gear = g;
@@ -492,6 +611,10 @@ public class EnderFarm implements ClientModInitializer {
             RegistryEntry<Enchantment> e = entry.getKey();
             if (e.isIn(EnchantmentTags.CURSE)) return false;
             if (!e.value().isAcceptableItem(g)) continue;
+            // có quy tắc thì sách không được chứa enchant ngoài danh sách
+            if (!rules.isEmpty() && g.getItem() instanceof ArmorItem armor
+                    && !rules.getOrDefault(armor.getSlotType(), Set.of())
+                    .contains(e.getKey().map(k -> k.getValue().getPath()).orElse(""))) return false;
             boolean conflict = have.getEnchantmentEntries().stream()
                     .anyMatch(o -> !o.getKey().equals(e) && !Enchantment.canBeCombined(e, o.getKey()));
             if (conflict) continue;
