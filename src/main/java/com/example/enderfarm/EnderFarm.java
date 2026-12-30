@@ -1251,7 +1251,7 @@ public class EnderFarm implements ClientModInitializer {
         long best = 0;
         String sample = null;
         for (Slot s : h.slots) {
-            if (s.inventory == mc.player.getInventory() || !s.getStack().isOf(done.getItem())) continue; // cùng loại đồ
+            if (s.inventory == mc.player.getInventory() || !isDone(s.getStack())) continue; // đúng loại đồ + đúng bộ enchant
             var lore = s.getStack().get(DataComponentTypes.LORE);
             if (lore == null) continue;
             long price = 0;
@@ -1261,7 +1261,8 @@ public class EnderFarm implements ClientModInitializer {
                 if (sample == null && line.contains("$")) sample = line;
                 if (line.toLowerCase().contains(me)) mine = true;
                 String plain = plain(line);
-                if (price == 0 && !plain.contains("thue") && (line.contains("$") || plain.startsWith("gia")))
+                if (price == 0 && !plain.contains("thue") && (line.contains("$") || plain.startsWith("gia")
+                        || line.matches("[^0-9A-Za-z]*[0-9][0-9.,]*\\s*[kKmMbB]\\s*")))
                     price = parsePrice(line.substring(Math.max(0, line.indexOf('$') + 1)));
             }
             // server xếp giá thấp nhất lên đầu: lấy món đầu tiên không phải của mình
