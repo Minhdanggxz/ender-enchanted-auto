@@ -68,6 +68,9 @@ public class EnderFarm implements ClientModInitializer {
     private String buyWord = "của bạn với giá";
     private boolean repairing; // đang cầm đồ hỏng tay trái chờ Mending sửa
     private int repairSlot;
+    private int relistMinutes = 5;            // 0 = tắt đăng lại
+    private long relistAt;                    // 0 = chưa có gì đang đăng
+    private int relistStep, relistTries, relistBefore;
     private long priceFloor, autoPrice, priceTime; // tự dò giá: sàn = 0 là tắt
     private String priceQuery = "";
     private int priceStep, priceTries;
@@ -108,6 +111,7 @@ public class EnderFarm implements ClientModInitializer {
         ClientReceiveMessageEvents.GAME.register((text, overlay) -> {
             String line = text.getString().replaceAll("§.", "").toLowerCase();
             if (plain(line).contains("dang dang ban qua nhieu")) sawFull = true;
+            if (!buyWord.isEmpty() && plain(line).contains(plain(buyWord))) startRelistTimer();
             if (ahFull && !buyWord.isEmpty() && plain(line).contains(plain(buyWord))) {
                 ahFull = false;
                 MinecraftClient mc = MinecraftClient.getInstance();
@@ -145,6 +149,7 @@ public class EnderFarm implements ClientModInitializer {
                 autoWalk = Boolean.parseBoolean(p.getProperty("di", "true").trim());
                 priceFloor = Long.parseLong(p.getProperty("priceFloor", "0").trim());
                 priceQuery = p.getProperty("priceQuery", "").trim();
+                relistMinutes = Integer.parseInt(p.getProperty("relistMinutes", "5").trim());
                 for (String rule : p.getProperty("rules", "").split(";")) {
                     String[] kv = rule.split(":", 2);
                     if (kv.length == 2) addRule(kv[0], kv[1]);
@@ -208,6 +213,10 @@ public class EnderFarm implements ClientModInitializer {
                                     autoPrice = 0;
                                     return save(c.getSource());
                                 }))))
+                .then(literal("danglai").then(argument("phut", IntegerArgumentType.integer(0, 1440)).executes(c -> {
+                    relistMinutes = IntegerArgumentType.getInteger(c, "phut");
+                    return save(c.getSource());
+                })))
                 .then(literal("barrel").executes(c -> { output = "barrel"; return save(c.getSource()); }))
                 .then(literal("ah")
                         .executes(c -> { output = "ah"; return save(c.getSource()); })
@@ -274,7 +283,7 @@ public class EnderFarm implements ClientModInitializer {
 
     private int info(FabricClientCommandSource src) {
         src.sendFeedback(Text.literal("[EnderFarm] output=" + output + ", giá AH=" + ahPrice
-                + ", ô xác nhận=" + ahConfirmSlot + ", bán ngọc khi có " + sellAt + ", tự đi=" + (autoWalk ? "bật" : "tắt") + ", tự dò giá=" + (priceFloor > 0 ? "sàn " + priceFloor + ", tìm " + priceQuery : "tắt") + ", chữ báo có người mua=" + buyWord + ", gộp sách=" + (gopA.isEmpty() ? "tắt" : gopA + " + " + gopB) + ", quy tắc ép=" + (rules.isEmpty() ? "quần+giày, mọi sách" : rulesText())));
+                + ", ô xác nhận=" + ahConfirmSlot + ", bán ngọc khi có " + sellAt + ", tự đi=" + (autoWalk ? "bật" : "tắt") + ", tự dò giá=" + (priceFloor > 0 ? "sàn " + priceFloor + ", tìm " + priceQuery : "tắt") + ", đăng lại sau " + relistMinutes + " phút, chữ báo có người mua=" + buyWord + ", gộp sách=" + (gopA.isEmpty() ? "tắt" : gopA + " + " + gopB) + ", quy tắc ép=" + (rules.isEmpty() ? "quần+giày, mọi sách" : rulesText())));
         return 1;
     }
 
@@ -282,7 +291,7 @@ public class EnderFarm implements ClientModInitializer {
         Path path = FabricLoader.getInstance().getConfigDir().resolve("enderfarm.properties");
         try {
             Files.writeString(path, "sellAt=" + sellAt + "\nsellCommand=" + sellCommand + "\ndelay=" + delay
-                    + "\noutput=" + output + "\nahPrice=" + ahPrice + "\nahConfirmSlot=" + ahConfirmSlot + "\nrules=" + rulesText() + "\ndi=" + autoWalk + "\npriceFloor=" + priceFloor + "\npriceQuery=" + priceQuery + "\nbuyWord=" + buyWord + "\ngop=" + (gopA.isEmpty() ? "" : gopA + "," + gopB) + "\n");
+                    + "\noutput=" + output + "\nahPrice=" + ahPrice + "\nahConfirmSlot=" + ahConfirmSlot + "\nrules=" + rulesText() + "\ndi=" + autoWalk + "\npriceFloor=" + priceFloor + "\npriceQuery=" + priceQuery + "\nrelistMinutes=" + relistMinutes + "\nbuyWord=" + buyWord + "\ngop=" + (gopA.isEmpty() ? "" : gopA + "," + gopB) + "\n");
         } catch (IOException e) {
             src.sendError(Text.literal("[EnderFarm] không lưu được config: " + e.getMessage()));
         }
@@ -308,6 +317,7 @@ public class EnderFarm implements ClientModInitializer {
             timeout = 0;
             release(mc);
             failed.clear();
+            relistStep = 0;
             priceStep = 0;
             priceTries = 0;
             endRepair(mc);
@@ -340,7 +350,7 @@ public class EnderFarm implements ClientModInitializer {
         if (returning) { returnHome(mc); return; }
         if (!farming) return;
         boolean levelOk = resumeLevel > 0 && mc.player.experienceLevel >= resumeLevel;
-        boolean canSellParked = output.equals("ah") && !ahFull && !parked.isEmpty();
+        boolean canSellParked = relistDue() || output.equals("ah") && !ahFull && !parked.isEmpty();
         if ((levelOk || canSellParked) && !repairing && sell == Sell.NONE && mc.currentScreen == null) {
             msg(mc, levelOk ? "Đủ level, ép tiếp" : "Lấy đồ trong barrel ra bán");
             resumeLevel = 0;
@@ -435,6 +445,8 @@ public class EnderFarm implements ClientModInitializer {
 
     // ===== Ép đồ =====
     private void enchantTick(MinecraftClient mc) {
+        if (relistStep == 0 && relistDue() && !storing && !fetching && mc.currentScreen == null) relistStep = 1;
+        if (relistStep > 0) { relistTick(mc); return; }
         if (!gopA.isEmpty()) { gopTick(mc); return; }
         ScreenHandler h = mc.player.currentScreenHandler;
         if (storing && output.equals("ah") && !ahFull) { sellAh(mc, h); return; }
@@ -590,6 +602,90 @@ public class EnderFarm implements ClientModInitializer {
         gopA = x;
         gopB = y;
         return true;
+    }
+
+    // ===== Quá lâu không bán được thì gỡ xuống đăng lại =====
+    private void startRelistTimer() {
+        relistAt = System.currentTimeMillis() + relistMinutes * 60_000L;
+    }
+
+    private boolean relistDue() {
+        return relistMinutes > 0 && priceFloor > 0 && output.equals("ah")
+                && relistAt > 0 && System.currentTimeMillis() >= relistAt;
+    }
+
+    private Slot ownButton(MinecraftClient mc, ScreenHandler h) {
+        for (Slot s : h.slots)
+            if (s.inventory != mc.player.getInventory() && s.getStack().isOf(Items.CHEST)
+                    && plain(s.getStack().getName().getString().replaceAll("§.", "")).contains("vat pham cua ban"))
+                return s;
+        return null;
+    }
+
+    private int countDone(MinecraftClient mc) {
+        int n = 0;
+        for (ItemStack x : mc.player.getInventory().main)
+            if (isDone(x)) n++;
+        return n;
+    }
+
+    private void endRelist(MinecraftClient mc) {
+        relistStep = 0;
+        if (mc.currentScreen != null) mc.player.closeHandledScreen();
+        wait = delay;
+    }
+
+    private void relistTick(MinecraftClient mc) {
+        ScreenHandler h = mc.player.currentScreenHandler;
+        boolean open = h instanceof GenericContainerScreenHandler;
+        if (relistStep == 1) {
+            if (mc.player.getInventory().getEmptySlot() < 0) { startRelistTimer(); endRelist(mc); return; }
+            mc.player.networkHandler.sendChatCommand("ah");
+            relistStep = 2;
+            relistTries = 0;
+            wait = delay * 6;
+            return;
+        }
+        if (++relistTries > 10) {
+            msg(mc, "Không gỡ được đồ trên AH, lát nữa thử lại");
+            startRelistTimer();
+            endRelist(mc);
+            return;
+        }
+        wait = 10;
+        if (relistStep == 2) { // mở "Vật phẩm của bạn"
+            Slot chest = open ? ownButton(mc, h) : null;
+            if (chest != null) {
+                pickup(mc, chest.id);
+                relistStep = 3;
+                relistTries = 0;
+                wait = delay * 4;
+            }
+        } else if (relistStep == 3) { // bấm đôi giày cuối trong 2 hàng đầu
+            if (!open || ownButton(mc, h) != null) return;
+            Slot last = null;
+            for (Slot s : h.slots)
+                if (s.id < 18 && s.inventory != mc.player.getInventory() && s.getStack().getItem() instanceof ArmorItem)
+                    last = s;
+            if (last == null) { // không còn gì đang đăng
+                relistAt = 0;
+                endRelist(mc);
+                return;
+            }
+            done = last.getStack().copy();
+            relistBefore = countDone(mc);
+            pickup(mc, last.id);
+            relistStep = 4;
+            relistTries = 0;
+            wait = delay * 4;
+        } else if (countDone(mc) > relistBefore) { // đồ đã về túi: dò giá mới rồi đăng
+            msg(mc, "Lâu chưa bán được, đăng lại giá mới");
+            startRelistTimer();
+            priceTime = 0;
+            ahFull = false; // vừa gỡ nên trống 1 slot
+            storing = true;
+            endRelist(mc);
+        }
     }
 
     private boolean isBox(MinecraftClient mc, BlockPos pos) {
@@ -1259,6 +1355,7 @@ public class EnderFarm implements ClientModInitializer {
                 return;
             }
             ahFails = 0;
+            if (relistAt == 0) startRelistTimer();
             for (int i = 0; i < made.size(); i++)
                 if (sameGear(made.get(i), done)) { made.remove(i); break; }
             inv.selectedSlot = ahHeld;
