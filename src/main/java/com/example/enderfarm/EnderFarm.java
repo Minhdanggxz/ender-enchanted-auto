@@ -68,6 +68,9 @@ public class EnderFarm implements ClientModInitializer {
     private String buyWord = "của bạn với giá";
     private boolean repairing; // đang cầm đồ hỏng tay trái chờ Mending sửa
     private int repairSlot;
+    private long priceFloor, autoPrice, priceTime; // tự dò giá: sàn = 0 là tắt
+    private String priceQuery = "";
+    private int priceStep, priceTries;
     private boolean autoWalk = true; // tự đi tới shulker/đe/barrel
     private boolean sawFull;              // server báo chữ đỏ hết slot
     private int ahWaits, ahFails, ahRetry; // chờ lag, số lần lỗi, hẹn giờ thử lại
@@ -140,6 +143,8 @@ public class EnderFarm implements ClientModInitializer {
                 String[] pair = p.getProperty("gop", "").split(",");
                 if (pair.length == 2) setGop(pair[0], pair[1]);
                 autoWalk = Boolean.parseBoolean(p.getProperty("di", "true").trim());
+                priceFloor = Long.parseLong(p.getProperty("priceFloor", "0").trim());
+                priceQuery = p.getProperty("priceQuery", "").trim();
                 for (String rule : p.getProperty("rules", "").split(";")) {
                     String[] kv = rule.split(":", 2);
                     if (kv.length == 2) addRule(kv[0], kv[1]);
@@ -188,6 +193,21 @@ public class EnderFarm implements ClientModInitializer {
                 .then(literal("tudi")
                         .then(literal("bat").executes(c -> { autoWalk = true; return save(c.getSource()); }))
                         .then(literal("tat").executes(c -> { autoWalk = false; return save(c.getSource()); })))
+                .then(literal("autogia")
+                        .then(literal("tat").executes(c -> { priceFloor = 0; autoPrice = 0; return save(c.getSource()); }))
+                        .then(argument("san", StringArgumentType.word())
+                                .then(argument("ten", StringArgumentType.greedyString()).executes(c -> {
+                                    long floor = parsePrice(StringArgumentType.getString(c, "san"));
+                                    if (floor <= 0) {
+                                        c.getSource().sendError(Text.literal("Giá sàn sai, ví dụ: 900k hoặc 1m"));
+                                        return 0;
+                                    }
+                                    priceFloor = floor;
+                                    priceQuery = StringArgumentType.getString(c, "ten").trim();
+                                    priceTime = 0;
+                                    autoPrice = 0;
+                                    return save(c.getSource());
+                                }))))
                 .then(literal("barrel").executes(c -> { output = "barrel"; return save(c.getSource()); }))
                 .then(literal("ah")
                         .executes(c -> { output = "ah"; return save(c.getSource()); })
@@ -254,7 +274,7 @@ public class EnderFarm implements ClientModInitializer {
 
     private int info(FabricClientCommandSource src) {
         src.sendFeedback(Text.literal("[EnderFarm] output=" + output + ", giá AH=" + ahPrice
-                + ", ô xác nhận=" + ahConfirmSlot + ", bán ngọc khi có " + sellAt + ", tự đi=" + (autoWalk ? "bật" : "tắt") + ", chữ báo có người mua=" + buyWord + ", gộp sách=" + (gopA.isEmpty() ? "tắt" : gopA + " + " + gopB) + ", quy tắc ép=" + (rules.isEmpty() ? "quần+giày, mọi sách" : rulesText())));
+                + ", ô xác nhận=" + ahConfirmSlot + ", bán ngọc khi có " + sellAt + ", tự đi=" + (autoWalk ? "bật" : "tắt") + ", tự dò giá=" + (priceFloor > 0 ? "sàn " + priceFloor + ", tìm " + priceQuery : "tắt") + ", chữ báo có người mua=" + buyWord + ", gộp sách=" + (gopA.isEmpty() ? "tắt" : gopA + " + " + gopB) + ", quy tắc ép=" + (rules.isEmpty() ? "quần+giày, mọi sách" : rulesText())));
         return 1;
     }
 
@@ -262,7 +282,7 @@ public class EnderFarm implements ClientModInitializer {
         Path path = FabricLoader.getInstance().getConfigDir().resolve("enderfarm.properties");
         try {
             Files.writeString(path, "sellAt=" + sellAt + "\nsellCommand=" + sellCommand + "\ndelay=" + delay
-                    + "\noutput=" + output + "\nahPrice=" + ahPrice + "\nahConfirmSlot=" + ahConfirmSlot + "\nrules=" + rulesText() + "\ndi=" + autoWalk + "\nbuyWord=" + buyWord + "\ngop=" + (gopA.isEmpty() ? "" : gopA + "," + gopB) + "\n");
+                    + "\noutput=" + output + "\nahPrice=" + ahPrice + "\nahConfirmSlot=" + ahConfirmSlot + "\nrules=" + rulesText() + "\ndi=" + autoWalk + "\npriceFloor=" + priceFloor + "\npriceQuery=" + priceQuery + "\nbuyWord=" + buyWord + "\ngop=" + (gopA.isEmpty() ? "" : gopA + "," + gopB) + "\n");
         } catch (IOException e) {
             src.sendError(Text.literal("[EnderFarm] không lưu được config: " + e.getMessage()));
         }
@@ -288,6 +308,8 @@ public class EnderFarm implements ClientModInitializer {
             timeout = 0;
             release(mc);
             failed.clear();
+            priceStep = 0;
+            priceTries = 0;
             endRepair(mc);
             ahFull = false;
             fetching = false;
@@ -1089,8 +1111,78 @@ public class EnderFarm implements ClientModInitializer {
                 done.get(DataComponentTypes.ENCHANTMENTS));
     }
 
+    // ===== Dò giá AH (tối đa 2 phút một lần) =====
+    private static long parsePrice(String text) {
+        var m = java.util.regex.Pattern.compile("([0-9][0-9.,]*)\\s*([kmb]?)").matcher(text.toLowerCase());
+        if (!m.find()) return 0;
+        String unit = m.group(2), num = m.group(1);
+        num = unit.isEmpty() ? num.replaceAll("[.,]", "") : num.replace(',', '.');
+        double mult = unit.equals("k") ? 1e3 : unit.equals("m") ? 1e6 : unit.equals("b") ? 1e9 : 1;
+        try {
+            return Math.round(Double.parseDouble(num) * mult);
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
+    // true = đang bận dò giá, chưa đăng bán
+    private boolean checkingPrice(MinecraftClient mc, ScreenHandler h) {
+        if (priceFloor <= 0 || priceQuery.isEmpty()) return false;
+        if (priceStep == 0) {
+            if (System.currentTimeMillis() - priceTime < 120_000) return false;
+            if (mc.currentScreen != null) { mc.player.closeHandledScreen(); wait = delay; return true; }
+            mc.player.networkHandler.sendChatCommand("ah " + priceQuery);
+            priceStep = 1;
+            priceTries = 0;
+            wait = delay * 6;
+            return true;
+        }
+        if (!(h instanceof GenericContainerScreenHandler)) {
+            if (++priceTries < 8) { wait = 10; return true; }
+            msg(mc, "Không mở được AH để dò giá, dùng giá cũ");
+        } else {
+            readPrices(mc, h);
+            mc.player.closeHandledScreen();
+        }
+        priceStep = 0;
+        priceTime = System.currentTimeMillis();
+        wait = delay * 2;
+        return true;
+    }
+
+    private void readPrices(MinecraftClient mc, ScreenHandler h) {
+        String me = mc.player.getName().getString().toLowerCase();
+        long best = 0;
+        String sample = null;
+        for (Slot s : h.slots) {
+            if (s.inventory == mc.player.getInventory() || !s.getStack().isOf(done.getItem())) continue; // cùng loại đồ
+            var lore = s.getStack().get(DataComponentTypes.LORE);
+            if (lore == null) continue;
+            long price = 0;
+            boolean mine = false;
+            for (Text t : lore.lines()) {
+                String line = t.getString().replaceAll("§.", "");
+                if (sample == null && line.contains("$")) sample = line;
+                if (line.toLowerCase().contains(me)) mine = true;
+                String plain = plain(line);
+                if (price == 0 && !plain.contains("thue") && (line.contains("$") || plain.startsWith("gia")))
+                    price = parsePrice(line.substring(Math.max(0, line.indexOf('$') + 1)));
+            }
+            // server xếp giá thấp nhất lên đầu: lấy món đầu tiên không phải của mình
+            if (!mine && price > 0) { best = price; break; }
+        }
+        if (best == 0) {
+            autoPrice = 0;
+            msg(mc, "Không đọc được giá trên AH, dùng giá " + ahPrice + (sample == null ? "" : " | lore: " + sample));
+            return;
+        }
+        autoPrice = Math.max(priceFloor, best - 50_000);
+        msg(mc, "Giá thấp nhất " + best + ", đăng " + autoPrice);
+    }
+
     private void sellAh(MinecraftClient mc, ScreenHandler h) {
         if (ahPrice.isEmpty()) { stop(mc, "Chưa đặt giá, gõ /ef ah <giá>"); return; }
+        if (ahStep == 0 && checkingPrice(mc, h)) return;
         var inv = mc.player.getInventory();
         if (ahStep == 0) {
             if (mc.currentScreen != null) return;
@@ -1126,7 +1218,8 @@ public class EnderFarm implements ClientModInitializer {
             }
             sawFull = false;
             ahWaits = 0;
-            mc.player.networkHandler.sendChatCommand("ah sell " + ahPrice);
+            String price = priceFloor > 0 && autoPrice > 0 ? Long.toString(autoPrice) : ahPrice;
+            mc.player.networkHandler.sendChatCommand("ah sell " + price);
             ahStep = 2;
             wait = delay * 8;
         } else if (ahStep == 2) {
