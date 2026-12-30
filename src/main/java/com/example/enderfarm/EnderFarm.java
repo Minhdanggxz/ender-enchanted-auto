@@ -68,6 +68,9 @@ public class EnderFarm implements ClientModInitializer {
     private String buyWord = "của bạn với giá";
     private boolean repairing; // đang cầm đồ hỏng tay trái chờ Mending sửa
     private int repairSlot;
+    private boolean autoWalk = true; // tự đi tới shulker/đe/barrel
+    private boolean sawFull;              // server báo chữ đỏ hết slot
+    private int ahWaits, ahFails, ahRetry; // chờ lag, số lần lỗi, hẹn giờ thử lại
     private String gopA = "", gopB = ""; // 2 enchant cần gộp, trống = tắt
     private boolean gopStore;
     private int repairTicks;       // giữ tối thiểu một lúc rồi mới rút về
@@ -101,6 +104,7 @@ public class EnderFarm implements ClientModInitializer {
         ClientTickEvents.END_CLIENT_TICK.register(this::tick);
         ClientReceiveMessageEvents.GAME.register((text, overlay) -> {
             String line = text.getString().replaceAll("§.", "").toLowerCase();
+            if (plain(line).contains("dang dang ban qua nhieu")) sawFull = true;
             if (ahFull && !buyWord.isEmpty() && plain(line).contains(plain(buyWord))) {
                 ahFull = false;
                 MinecraftClient mc = MinecraftClient.getInstance();
@@ -135,6 +139,7 @@ public class EnderFarm implements ClientModInitializer {
                 if (buyWord.equals("bought your")) buyWord = "của bạn với giá";
                 String[] pair = p.getProperty("gop", "").split(",");
                 if (pair.length == 2) setGop(pair[0], pair[1]);
+                autoWalk = Boolean.parseBoolean(p.getProperty("di", "true").trim());
                 for (String rule : p.getProperty("rules", "").split(";")) {
                     String[] kv = rule.split(":", 2);
                     if (kv.length == 2) addRule(kv[0], kv[1]);
@@ -180,6 +185,9 @@ public class EnderFarm implements ClientModInitializer {
                                     }
                                     return save(c.getSource());
                                 }))))
+                .then(literal("tudi")
+                        .then(literal("bat").executes(c -> { autoWalk = true; return save(c.getSource()); }))
+                        .then(literal("tat").executes(c -> { autoWalk = false; return save(c.getSource()); })))
                 .then(literal("barrel").executes(c -> { output = "barrel"; return save(c.getSource()); }))
                 .then(literal("ah")
                         .executes(c -> { output = "ah"; return save(c.getSource()); })
@@ -246,7 +254,7 @@ public class EnderFarm implements ClientModInitializer {
 
     private int info(FabricClientCommandSource src) {
         src.sendFeedback(Text.literal("[EnderFarm] output=" + output + ", giá AH=" + ahPrice
-                + ", ô xác nhận=" + ahConfirmSlot + ", bán ngọc khi có " + sellAt + ", chữ báo có người mua=" + buyWord + ", gộp sách=" + (gopA.isEmpty() ? "tắt" : gopA + " + " + gopB) + ", quy tắc ép=" + (rules.isEmpty() ? "quần+giày, mọi sách" : rulesText())));
+                + ", ô xác nhận=" + ahConfirmSlot + ", bán ngọc khi có " + sellAt + ", tự đi=" + (autoWalk ? "bật" : "tắt") + ", chữ báo có người mua=" + buyWord + ", gộp sách=" + (gopA.isEmpty() ? "tắt" : gopA + " + " + gopB) + ", quy tắc ép=" + (rules.isEmpty() ? "quần+giày, mọi sách" : rulesText())));
         return 1;
     }
 
@@ -254,7 +262,7 @@ public class EnderFarm implements ClientModInitializer {
         Path path = FabricLoader.getInstance().getConfigDir().resolve("enderfarm.properties");
         try {
             Files.writeString(path, "sellAt=" + sellAt + "\nsellCommand=" + sellCommand + "\ndelay=" + delay
-                    + "\noutput=" + output + "\nahPrice=" + ahPrice + "\nahConfirmSlot=" + ahConfirmSlot + "\nrules=" + rulesText() + "\nbuyWord=" + buyWord + "\ngop=" + (gopA.isEmpty() ? "" : gopA + "," + gopB) + "\n");
+                    + "\noutput=" + output + "\nahPrice=" + ahPrice + "\nahConfirmSlot=" + ahConfirmSlot + "\nrules=" + rulesText() + "\ndi=" + autoWalk + "\nbuyWord=" + buyWord + "\ngop=" + (gopA.isEmpty() ? "" : gopA + "," + gopB) + "\n");
         } catch (IOException e) {
             src.sendError(Text.literal("[EnderFarm] không lưu được config: " + e.getMessage()));
         }
@@ -297,6 +305,7 @@ public class EnderFarm implements ClientModInitializer {
         }
         if (!mc.player.isAlive()) { farming = enchanting = returning = repairing = false; home = null; release(mc); return; }
         if (sellCooldown > 0) sellCooldown--;
+        if (ahRetry > 0 && --ahRetry == 0) ahFull = false;
         if (wait > 0) { wait--; return; }
 
         if (returnOffhand) {
@@ -742,6 +751,12 @@ public class EnderFarm implements ClientModInitializer {
             }
         }
         if (!reachable) {
+            if (!autoWalk) {
+                // không đi: rương xa thì bỏ qua, đe/barrel xa thì báo
+                if (isBox(mc, target)) seen.put(target, new ArrayList<>());
+                else stop(mc, name + " ngoài tầm với (đang tắt tự đi)");
+                return;
+            }
             // đụng vật cản quá lâu thì bỏ rương đó, sang cái khác
             if (walkTicks > 30 && p.horizontalCollision && isBox(mc, target)) {
                 release(mc);
@@ -1109,6 +1124,8 @@ public class EnderFarm implements ClientModInitializer {
                 }
                 return;
             }
+            sawFull = false;
+            ahWaits = 0;
             mc.player.networkHandler.sendChatCommand("ah sell " + ahPrice);
             ahStep = 2;
             wait = delay * 8;
@@ -1127,14 +1144,28 @@ public class EnderFarm implements ClientModInitializer {
             wait = delay * 4;
         } else {
             if (mc.currentScreen != null) mc.player.closeHandledScreen();
-            if (isDone(mc.player.getMainHandStack())) {
-                msg(mc, "AH không nhận (hết slot?), cất tạm vào barrel");
+            if (sawFull) {
+                msg(mc, "AH hết slot, cất tạm vào barrel");
                 ahFull = true;
+                ahRetry = 0; // chờ có người mua
+                ahFails = 0;
                 inv.selectedSlot = ahHeld;
                 ahStep = 0;
                 wait = delay;
                 return;
             }
+            if (isDone(mc.player.getMainHandStack())) {
+                if (++ahWaits < 10) { wait = 10; return; } // server lag, chờ thêm
+                inv.selectedSlot = ahHeld;
+                ahStep = 0;
+                if (++ahFails < 3) { wait = 40; return; }  // đăng lại
+                msg(mc, "Đăng AH lỗi 3 lần, cất barrel, 1 phút nữa thử lại");
+                ahFails = 0;
+                ahFull = true;
+                ahRetry = 1200;
+                return;
+            }
+            ahFails = 0;
             for (int i = 0; i < made.size(); i++)
                 if (sameGear(made.get(i), done)) { made.remove(i); break; }
             inv.selectedSlot = ahHeld;
