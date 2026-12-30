@@ -68,9 +68,12 @@ public class EnderFarm implements ClientModInitializer {
     private String buyWord = "của bạn với giá";
     private boolean repairing; // đang cầm đồ hỏng tay trái chờ Mending sửa
     private int repairSlot;
+    private int priceUses;                       // còn bán được mấy món bằng giá vừa dò
+    private ItemStack priced = ItemStack.EMPTY;  // món đã dò giá
     private int relistMinutes = 5;            // 0 = tắt đăng lại
     private long relistAt;                    // 0 = chưa có gì đang đăng
     private int relistStep, relistTries, relistBefore;
+    private final List<ItemStack> relistQueue = new ArrayList<>(); // đã gỡ, chờ đăng lại
     private long priceFloor, autoPrice, priceTime; // tự dò giá: sàn = 0 là tắt
     private String priceQuery = "";
     private int priceStep, priceTries;
@@ -445,6 +448,11 @@ public class EnderFarm implements ClientModInitializer {
 
     // ===== Ép đồ =====
     private void enchantTick(MinecraftClient mc) {
+        // còn đồ đã gỡ thì đăng tiếp
+        if (!storing && !fetching && relistStep == 0 && !relistQueue.isEmpty() && mc.currentScreen == null) {
+            done = relistQueue.remove(0);
+            storing = true;
+        }
         if (relistStep == 0 && relistDue() && !storing && !fetching && mc.currentScreen == null) relistStep = 1;
         if (relistStep > 0) { relistTick(mc); return; }
         if (!gopA.isEmpty()) { gopTick(mc); return; }
@@ -639,7 +647,7 @@ public class EnderFarm implements ClientModInitializer {
         ScreenHandler h = mc.player.currentScreenHandler;
         boolean open = h instanceof GenericContainerScreenHandler;
         if (relistStep == 1) {
-            if (mc.player.getInventory().getEmptySlot() < 0) { startRelistTimer(); endRelist(mc); return; }
+            if (mc.player.getInventory().getEmptySlot() < 0) { finishRelist(mc); return; }
             mc.player.networkHandler.sendChatCommand("ah");
             relistStep = 2;
             relistTries = 0;
@@ -648,8 +656,7 @@ public class EnderFarm implements ClientModInitializer {
         }
         if (++relistTries > 10) {
             msg(mc, "Không gỡ được đồ trên AH, lát nữa thử lại");
-            startRelistTimer();
-            endRelist(mc);
+            finishRelist(mc);
             return;
         }
         wait = 10;
@@ -668,8 +675,10 @@ public class EnderFarm implements ClientModInitializer {
                 if (s.id < 18 && s.inventory != mc.player.getInventory() && s.getStack().getItem() instanceof ArmorItem)
                     last = s;
             if (last == null) { // không còn gì đang đăng
-                relistAt = 0;
-                endRelist(mc);
+                if (relistQueue.isEmpty()) {
+                    relistAt = 0;
+                    endRelist(mc);
+                } else finishRelist(mc);
                 return;
             }
             done = last.getStack().copy();
@@ -678,14 +687,25 @@ public class EnderFarm implements ClientModInitializer {
             relistStep = 4;
             relistTries = 0;
             wait = delay * 4;
-        } else if (countDone(mc) > relistBefore) { // đồ đã về túi: dò giá mới rồi đăng
-            msg(mc, "Lâu chưa bán được, đăng lại giá mới");
-            startRelistTimer();
-            priceTime = 0;
-            ahFull = false; // vừa gỡ nên trống 1 slot
-            storing = true;
-            endRelist(mc);
+        } else if (countDone(mc) > relistBefore) { // đồ đã về túi
+            relistQueue.add(done.copy());
+            if (relistQueue.size() < 3) { // gỡ tiếp
+                mc.player.closeHandledScreen();
+                relistStep = 1;
+                wait = delay * 2;
+            } else finishRelist(mc);
         }
+    }
+
+    // Gỡ xong: dò giá mới rồi đăng lần lượt
+    private void finishRelist(MinecraftClient mc) {
+        startRelistTimer();
+        if (!relistQueue.isEmpty()) {
+            msg(mc, "Lâu chưa bán được, đăng lại " + relistQueue.size() + " món giá mới");
+            priceTime = 0;
+            ahFull = false; // vừa gỡ nên trống slot
+        }
+        endRelist(mc);
     }
 
     private boolean isBox(MinecraftClient mc, BlockPos pos) {
@@ -1225,7 +1245,7 @@ public class EnderFarm implements ClientModInitializer {
     private boolean checkingPrice(MinecraftClient mc, ScreenHandler h) {
         if (priceFloor <= 0 || priceQuery.isEmpty()) return false;
         if (priceStep == 0) {
-            if (System.currentTimeMillis() - priceTime < 120_000) return false;
+            if (priceUses > 0 && isDone(priced) && System.currentTimeMillis() - priceTime < 600_000) return false;
             if (mc.currentScreen != null) { mc.player.closeHandledScreen(); wait = delay; return true; }
             mc.player.networkHandler.sendChatCommand("ah " + priceQuery);
             priceStep = 1;
@@ -1242,6 +1262,8 @@ public class EnderFarm implements ClientModInitializer {
         }
         priceStep = 0;
         priceTime = System.currentTimeMillis();
+        priceUses = 3;
+        priced = done.copy();
         wait = delay * 2;
         return true;
     }
@@ -1249,6 +1271,7 @@ public class EnderFarm implements ClientModInitializer {
     private void readPrices(MinecraftClient mc, ScreenHandler h) {
         String me = mc.player.getName().getString().toLowerCase();
         long best = 0;
+        List<Long> found = new ArrayList<>();
         String sample = null;
         for (Slot s : h.slots) {
             if (s.inventory == mc.player.getInventory() || !isDone(s.getStack())) continue; // đúng loại đồ + đúng bộ enchant
@@ -1265,8 +1288,13 @@ public class EnderFarm implements ClientModInitializer {
                         || line.matches("[^0-9A-Za-z]*[0-9][0-9.,]*\\s*[kKmMbB]\\s*")))
                     price = parsePrice(line.substring(Math.max(0, line.indexOf('$') + 1)));
             }
-            // server xếp giá thấp nhất lên đầu: lấy món đầu tiên không phải của mình
-            if (!mine && price > 0) { best = price; break; }
+            // server xếp giá thấp nhất lên đầu: gom 3 món đầu không phải của mình
+            if (!mine && price > 0) found.add(price);
+            if (found.size() == 3) break;
+        }
+        if (!found.isEmpty()) {
+            Collections.sort(found);
+            best = found.get(found.size() / 2); // giá ở giữa, bỏ qua đứa phá giá
         }
         if (best == 0) {
             autoPrice = 0;
@@ -1274,7 +1302,7 @@ public class EnderFarm implements ClientModInitializer {
             return;
         }
         autoPrice = Math.max(priceFloor, best - 50_000);
-        msg(mc, "Giá thấp nhất " + best + ", đăng " + autoPrice);
+        msg(mc, "Giá 3 món đầu " + found + ", đăng " + autoPrice);
     }
 
     private void sellAh(MinecraftClient mc, ScreenHandler h) {
@@ -1357,6 +1385,7 @@ public class EnderFarm implements ClientModInitializer {
             }
             ahFails = 0;
             if (relistAt == 0) startRelistTimer();
+            priceUses--;
             for (int i = 0; i < made.size(); i++)
                 if (sameGear(made.get(i), done)) { made.remove(i); break; }
             inv.selectedSlot = ahHeld;
